@@ -56,7 +56,7 @@ namespace libClonezilla.Partitions
 
             if (desiredContent == DesiredContent.Files)
             {
-                var tree = GetTree();
+                var tree = GetTree(partitionFolder);
                 partitionFolder.AddChildren(tree);
             }
         }
@@ -115,7 +115,8 @@ namespace libClonezilla.Partitions
             };
         }
 
-        public List<FileSystemEntry> GetTree()
+        //partitionFolder: the folder serving the partition's root, which holds any streams of the root folder itself
+        public List<FileSystemEntry> GetTree(Folder partitionFolder)
         {
             var container = Partition.Container;
             var partitionName = Partition.PartitionName;
@@ -139,7 +140,7 @@ namespace libClonezilla.Partitions
 
                 if (extractor is IFileListProvider fileListProvider)
                 {
-                    filesInArchive = Partition.GetFilesInPartition(fileListProvider).ToList();
+                    filesInArchive = UnavailableEntries.Exclude(Partition.GetFilesInPartition(fileListProvider).ToList(), $"[{container.ContainerName}] [{partitionName}]");
 
                     //S4: no Stream.Synchronized wrapper here. Every consumer of these streams already
                     //serialises: DokanVFS.ReadFile locks the per-handle stream's ReadLock (each handle
@@ -178,18 +179,28 @@ namespace libClonezilla.Partitions
                 return [];
             }
 
-            Log.Information($"[{container.ContainerName}] [{partitionName}] Contains {filesInArchive.Count:N0} files.");
+            var streamCount = filesInArchive.Count(entry => entry.IsAltStream);
+            var streamsNote = streamCount > 0 ? $", and {streamCount:N0} alternate data stream(s)" : "";
+            var wofCounts = filesInArchive
+                                .Where(entry => entry.Wof != null)
+                                .GroupBy(entry => entry.Wof!.Value)
+                                .OrderBy(group => group.Key)
+                                .Select(group => $"{group.Count():N0} {group.Key}")
+                                .ToList();
+            var wofNote = wofCounts.Count > 0 ? $" (WOF-compressed, served decompressed: {string.Join(", ", wofCounts)})" : "";
+            Log.Information($"[{container.ContainerName}] [{partitionName}] Contains {filesInArchive.Count - streamCount:N0} files{wofNote}{streamsNote}.");
 
             Log.Information($"[{container.ContainerName}] [{partitionName}] Creating file system tree.");
-            var tree = CreateTree(container.ContainerName, partitionName, filesInArchive, extractor);
+            var tree = CreateTree(container.ContainerName, partitionName, filesInArchive, extractor, partitionFolder);
 
             return tree;
         }
 
-        protected static List<FileSystemEntry> CreateTree(string containerName, string partitionName, List<ArchiveEntry> allEntries, IExtractor extractor)
+        protected static List<FileSystemEntry> CreateTree(string containerName, string partitionName, List<ArchiveEntry> allEntries, IExtractor extractor, Folder partitionRoot)
         {
             Log.Debug($"[{containerName}] [{partitionName}] Building folder dictionary.");
             var entries = allEntries
+                                .Where(archiveEntry => !archiveEntry.IsAltStream)   //streams hang off their host (AttachAlternateStreams), not a folder
                                 .Select(archiveEntry =>
                                 {
                                     FileSystemEntry newEntry;
@@ -283,6 +294,14 @@ namespace libClonezilla.Partitions
                 Log.Information($"[{containerName}] [{partitionName}] {synthesisedFolders.Count:N0} folder(s) were missing from the listing; created them so their contents keep their paths.");
             }
 
+            //Attached while the tree is still unreachable from the mount (the caller adds it to the partition folder next),
+            //except a stream of the root folder itself, which goes on the live partition folder (copy-on-write, so that's safe).
+            var entriesByPath = entries.ToDictionary(entry => entry.PathInArchive, entry => entry.NewEntry, StringComparer.Ordinal);
+            AttachAlternateStreams(containerName, partitionName, allEntries, extractor, hostPath =>
+                hostPath.Length == 0 ? partitionRoot
+                : entriesByPath.TryGetValue(hostPath, out var host) ? host
+                : folderLookup.GetValueOrDefault(hostPath));
+
             var tree = entries
                             .Select(entry => entry.NewEntry)
                             .Cast<FileSystemEntry>()
@@ -291,6 +310,34 @@ namespace libClonezilla.Partitions
                             .ToList();
 
             return tree;
+        }
+
+        //Each alternate data stream (NTFS "file:stream") is served as a stream of its file or folder, the way Windows serves
+        //one: absent from folder listings, listed by FindStreams (dir /r), opened as "file:stream". It used to be listed as
+        //a file named "file:stream", which no program could open (Dokan rejects ':' unless streams are on) and which made
+        //.NET folder enumeration throw.
+        static void AttachAlternateStreams(string containerName, string partitionName, List<ArchiveEntry> allEntries, IExtractor extractor, Func<string, FileSystemEntry?> findHost)
+        {
+            var orphaned = 0;
+            foreach (var archiveEntry in allEntries)
+            {
+                if (!archiveEntry.IsAltStream) continue;
+
+                var (hostPath, streamName) = ArchiveEntry.SplitAltStreamPath(archiveEntry.Path);
+                var host = findHost(hostPath);
+                if (host == null)
+                {
+                    orphaned++;
+                    continue;
+                }
+
+                host.AddAlternateStream(new SevenZipBackedFileEntry(archiveEntry, null, extractor) { Name = streamName });
+            }
+
+            if (orphaned > 0)
+            {
+                Log.Information($"[{containerName}] [{partitionName}] {orphaned:N0} alternate data stream(s) belong to a file or folder the listing doesn't include; they are left out.");
+            }
         }
     }
 }

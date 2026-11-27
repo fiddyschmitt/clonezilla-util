@@ -23,6 +23,12 @@ Now run the following command:
 
 A virtual drive is created, containing all the files in the Clonezilla archive. (`--mount` also accepts an existing, empty folder on an NTFS volume, such as `--mount C:\mnt\backup`. Leave it out to have a free drive letter chosen for you.)
 
+NTFS alternate data streams are served as streams, as Windows serves them: `dir /r` lists them, and `file.txt:streamname` opens one.
+
+Files that Windows compressed with `compact /exe` or CompactOS (WOF compression) are served decompressed. A file whose content isn't in the image at all is left out, and the log says how many were. That covers online-only cloud files (such as OneDrive's Files On-Demand) that were never downloaded, and WIMBoot files backed by an external `.wim`. `list` and `extract` leave them out too.
+
+An NTFS partition imaged before Windows had finished with it (after a crash or a forced power-off, for example) can hold files whose last writes aren't in the image. clonezilla-util checks for them the first time it lists such a partition. They are served with zeros where their data is missing, the console says how many there are, and the log file lists them.
+
 <div style="float:left;margin:100px 50px 50px 0" markdown="1">
 <kbd>
 <img src="https://user-images.githubusercontent.com/15338956/149607919-96f95a2d-c492-4e5a-91ec-a2626da77a17.png" width="800">
@@ -131,6 +137,11 @@ it, so it never pushes the machine into paging.
 - `--memory-reserve <MB>` — physical RAM to always leave free (default: the larger of 1 GB or 8% of RAM).
   Raise it to be gentler on other programs; lower it to give the cache more room. Env: `CLONEZILLA_MEMORY_RESERVE_MB`.
 - `--cache-max <MB>` — optional hard cap on the total cache regardless of free memory. Env: `CLONEZILLA_CACHE_MAX_MB`.
+
+# Logs
+
+Each run writes a log to the `logs` folder beside clonezilla-util.exe, or to `%LOCALAPPDATA%\clonezilla-util\logs` if
+that folder can't be written to (for example, under Program Files).
 
 # Building from source
 

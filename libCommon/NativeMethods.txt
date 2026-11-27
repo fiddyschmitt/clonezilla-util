@@ -3,3 +3,5 @@ SetInformationJobObject
 AssignProcessToJobObject
 DeviceIoControl
 GlobalMemoryStatusEx
+GetVolumePathName
+GetVolumeInformation

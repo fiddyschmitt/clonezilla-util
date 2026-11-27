@@ -69,7 +69,25 @@ namespace libDokan
         //True when `entry` is the entry at `path` (Dokan's "\folder\file" form): every path segment is compared with
         //the entry's parent chain, leaf first, without allocating. The L11 context guards used to compare only the
         //leaf name, so a context for a same-named file in another folder passed them (gh review F25).
+        //An alternate data stream is at "\folder\file:stream" (or ":stream:$DATA"), and "\folder\file::$DATA" is the file.
         static bool IsEntryAtPath(FileSystemEntry entry, string path)
+        {
+            if (entry.StreamHost is { } host)
+            {
+                return RootFolder.TrySplitStreamPath(path, out var hostPath, out var streamName)
+                    && streamName != null
+                    && streamName.Equals(entry.Name, StringComparison.OrdinalIgnoreCase)
+                    && IsEntryAtLiteralPath(host, hostPath);
+            }
+
+            if (IsEntryAtLiteralPath(entry, path)) return true;
+            return path.Contains(':')
+                && RootFolder.TrySplitStreamPath(path, out var mainPath, out var mainStream)
+                && mainStream == null
+                && IsEntryAtLiteralPath(entry, mainPath);
+        }
+
+        static bool IsEntryAtLiteralPath(FileSystemEntry entry, string path)
         {
             var remaining = path.AsSpan().TrimEnd('\\');
             for (FileSystemEntry? current = entry; current is not null and not RootFolder; current = current.Parent)
@@ -782,9 +800,11 @@ namespace libDokan
             fileSystemName = "clonezilla-util";
             maximumComponentLength = 256;
 
-            //note: no CaseSensitiveSearch, because path lookups are case-insensitive
+            //note: no CaseSensitiveSearch, because path lookups are case-insensitive. NamedStreams: NTFS alternate data
+            //streams are served as streams (FindStreams; OnDemandVFS mounts with DokanOptions.AltStream).
             features = FileSystemFeatures.CasePreservedNames |
                         FileSystemFeatures.UnicodeOnDisk |
+                        FileSystemFeatures.NamedStreams |
                         FileSystemFeatures.ReadOnlyVolume;
 
             return Trace(nameof(GetVolumeInformation), null, info, DokanResult.Success, "out " + volumeLabel,
@@ -814,10 +834,46 @@ namespace libDokan
             return Trace(nameof(Unmounted), null, info, DokanResult.Success);
         }
 
+        //DokanNet 2.3.0.3 crashes the process on any stream this returns, so while it's the DokanNet in use, streams are
+        //listed by DokanFindStreamsFix's own callback (which calls ListStreams) and this answers NotImplemented: reached
+        //only if that fix couldn't be installed, or in the moment between mounting and installing it.
         public NtStatus FindStreams(string fileName, out IList<FileInformation> streams, IDokanFileInfo info)
         {
             streams = Array.Empty<FileInformation>();
-            return Trace(nameof(FindStreams), fileName, info, DokanResult.NotImplemented);
+            if (DokanFindStreamsFix.DokanNetIsBroken) return Trace(nameof(FindStreams), fileName, info, DokanResult.NotImplemented);
+
+            var status = ListStreams(fileName, out var list);
+            if (status == DokanResult.Success) streams = list.Select(stream => new FileInformation { FileName = stream.Name, Length = stream.Length }).ToList();
+            return Trace(nameof(FindStreams), fileName, info, status);
+        }
+
+        /// <summary>
+        /// A file's or folder's streams as NTFS lists them (FindFirstStreamW: dir /r, Get-Item -Stream *): a file's own data
+        /// as "::$DATA", then each alternate data stream as ":name:$DATA". A folder has no data of its own, so it lists only
+        /// its alternate streams, if any. Asked about a stream, it lists the streams of that stream's file.
+        /// </summary>
+        public NtStatus ListStreams(string fileName, out List<(string Name, long Length)> streams)
+        {
+            streams = [];
+            try
+            {
+                var entry = Root.GetEntryFromPath(fileName);
+                if (entry?.StreamHost is { } host) entry = host;
+                if (entry == null) return DokanResult.FileNotFound;
+
+                if (entry is FileEntry file) streams.Add(("::$DATA", file.Length));
+                foreach (var stream in entry.AlternateStreams)
+                {
+                    streams.Add(($":{stream.Name}:$DATA", stream.Length));
+                }
+                return DokanResult.Success;
+            }
+            catch (Exception ex)
+            {
+                Log.Error(ex, $"Listing the streams of '{fileName}' failed.");
+                streams = [];
+                return DokanResult.Error;
+            }
         }
 
         public IList<FileInformation> FindFilesHelper(string fileName, string searchPattern)

@@ -2,6 +2,7 @@ using DokanNet;
 using DokanNet.Logging;
 using libCommon;
 using libDokan;
+using libDokan.VFS;
 using libDokan.VFS.Folders;
 using Serilog;
 using System;
@@ -163,7 +164,9 @@ namespace libClonezilla.VFS
                             //options.Options = DokanOptions.WriteProtection | DokanOptions.NetworkDrive | DokanOptions.MountManager;
                             //options.UNCName = @"\myfs\dokan";
 
-                            options.Options = DokanOptions.WriteProtection;
+                            //AltStream: NTFS alternate data streams are opened as "file:stream" and listed by FindStreams,
+                            //as on Windows. Without it Dokan rejects any name containing ':' (ERROR_INVALID_PARAMETER).
+                            options.Options = DokanOptions.WriteProtection | DokanOptions.AltStream;
                             options.MountPoint = mountPoint;
 
                             //Make the per-operation timeout explicit instead of relying on the driver
@@ -177,6 +180,9 @@ namespace libClonezilla.VFS
                             //multiple threads, so concurrent reads/lookups are not serialised.
                         });
                     using var dokanInstance = dokanBuilder.Build(vfs);
+
+                    //DokanNet 2.3.0.3 crashes on any stream FindStreams lists; route the listing around it (see the class)
+                    DokanFindStreamsFix.TryInstall(dokanInstance, vfs);
 
                     stopMount.WaitOne();
                 }

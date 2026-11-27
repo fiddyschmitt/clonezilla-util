@@ -78,13 +78,31 @@ namespace libClonezilla.Extractors
             pathToItem = new Dictionary<string, (uint, long)>(entries.Count, StringComparer.Ordinal);
             foreach (var e in entries)
             {
+                //A WOF-compressed file's data lives compressed in its "WofCompressedData" stream. Windows hides that
+                //stream (dir /r doesn't show it, and it can't be opened), so list, extract and mount leave it out too.
+                if (e.IsAltStream && IsWofBackingStream(e.Path)) continue;
+
+                //A WOF file whose content isn't in the image (WIMBoot) or can't be decoded, and an online-only cloud file,
+                //would read back as zeros. Each stays in the list, marked, so that every run can report it
+                //(UnavailableEntries), but it can't be opened.
+                var unavailable = e.NotLocal ? ContentUnavailable.OnlineOnly : e.Wof switch
+                {
+                    WofState.External => ContentUnavailable.WofExternal,
+                    WofState.Unsupported => ContentUnavailable.WofUnsupported,
+                    _ => ContentUnavailable.None,
+                };
+
                 //The first entry for a path wins, as it does in the mount's tree (CreateTree keeps each path's first
                 //entry). This kept the last, so a duplicated path could show one entry's size and serve another's
                 //bytes; the list drops the duplicate too, so list, extract and mount agree (gh review F28).
-                if (!pathToItem.TryAdd(e.Path, (e.Index, e.Size))) continue;
+                if (!pathToItem.TryAdd(e.Path, unavailable == ContentUnavailable.None ? (e.Index, e.Size) : UnavailableItem)) continue;
                 fileList.Add(new ArchiveEntry(e.Path)
                 {
                     IsFolder = e.IsDir,
+                    IsAltStream = e.IsAltStream,
+                    Wof = e.Wof == WofState.Decompressed ? e.WofAlgorithm : null,
+                    Unavailable = unavailable,
+                    INode = e.INode ?? -1,
                     Size = e.Size,
                     Modified = e.Modified ?? default,
                     Created = e.Created ?? default,
@@ -98,14 +116,26 @@ namespace libClonezilla.Extractors
 
         public IEnumerable<ArchiveEntry> GetFileList() => fileList;
 
-        public Stream Extract(string pathInArchive)
+        const string WofBackingStreamName = "WofCompressedData";
+
+        //pathToItem's value for an entry whose content can't be served (ArchiveEntry.Unavailable)
+        static readonly (uint Index, long Size) UnavailableItem = (uint.MaxValue, -1);
+
+        static bool IsWofBackingStream(string streamPath) =>
+            ArchiveEntry.SplitAltStreamPath(streamPath).StreamName.Equals(WofBackingStreamName, StringComparison.OrdinalIgnoreCase);
+
+        public Stream Extract(string pathInArchive) => Extract(pathInArchive, missingData: false);
+
+        public Stream Extract(string pathInArchive, bool missingData)
         {
             if (!pathToItem.TryGetValue(pathInArchive, out var item))
                 throw new FileNotFoundException($"Entry not found in partition: {pathInArchive}");
+            if (item == UnavailableItem)
+                throw new IOException($"The content of '{pathInArchive}' isn't in this image, or can't be decoded from it (see ArchiveEntry.Unavailable).");
 
             //The returned stream holds no worker, so opening a file is instant and never blocks - any
             //number of files can be open concurrently. A worker is borrowed only per Read.
-            return new PooledNativeItemStream(this, item.Index, item.Size);
+            return new PooledNativeItemStream(this, item.Index, item.Size, missingData);
         }
 
         //Borrow a worker for a single read. Blocks only while every worker is mid-read (brief), never

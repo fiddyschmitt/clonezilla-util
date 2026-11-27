@@ -33,4 +33,9 @@
     <ProjectReference Include="..\libPartclone\libPartclone.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- NtfsMissingData's MFT parsing and the item stream's zero-filling are unit-tested directly from the test project -->
+    <InternalsVisibleTo Include="clonezilla-util_tests" />
+  </ItemGroup>
+
 </Project>

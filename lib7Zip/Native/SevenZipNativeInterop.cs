@@ -26,17 +26,23 @@ namespace lib7Zip.Native
             public SeekFn Seek;
         }
 
-        // Mirrors SevenZipItemInfo. Natural alignment matches the C struct (2 bytes + 6 pad + 6x 8-byte fields).
+        // Mirrors SevenZipItemInfo. Natural alignment matches the C struct (7 bytes + 1 pad + 7x 8-byte fields).
         [StructLayout(LayoutKind.Sequential)]
         public struct ItemInfo
         {
             public byte IsDir;
             public byte HasOffset;
+            public byte IsAltStream;
+            public byte Wof;            //SEVENZIP_WOF_* (WofState)
+            public byte WofAlgorithm;   //SEVENZIP_WOF_XPRESS4K etc. (WofAlgorithm); valid only if Wof == Decompressed
+            public byte NotLocal;       //1 for an online-only cloud file: its content isn't in this file system
+            public byte HasINode;       //1 if INode is set
             public ulong Size;
             public long Offset;
             public long ModifiedFileTime;
             public long CreatedFileTime;
             public long AccessedFileTime;
+            public ulong INode;         //kpidINode: for NTFS, the file's MFT record number, an alternate stream's too
         }
 
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Unicode)]
@@ -61,6 +67,9 @@ namespace lib7Zip.Native
 
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
         public static extern void SevenZip_ItemClose(IntPtr itemStream);
+
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int SevenZip_OpenWofStream(in InStreamCallbacks callbacks, IntPtr ctx, ulong packedSize, ulong size, uint algorithm, out ItemStreamHandle itemStream);
 
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
         public static extern void SevenZip_Close(IntPtr handle);

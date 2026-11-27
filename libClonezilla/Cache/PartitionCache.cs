@@ -26,7 +26,12 @@ namespace libClonezilla.Cache
             ClonezillaCacheFolder = clonezillaCacheFolder;
             PartitionName = partitionName;
 
-            FileListFilename = Path.Combine(ClonezillaCacheFolder, $"{partitionName}.Files.json");
+            //v2: entries flag alternate data streams (IsAltStream) and leave out WOF's "WofCompressedData" streams. They
+            //also record WOF compression (Wof), content that can't be served (Unavailable), and data that isn't all in the
+            //image (MissingData, which NtfsMissingData finds only when the list is made). A v1 ".Files.json" has none of
+            //these and lists every stream as a file, so the new name forces a one-time re-list; the old file is left for a
+            //cache clear, as the older index versions were.
+            FileListFilename = Path.Combine(ClonezillaCacheFolder, $"{partitionName}.Files_v2.json");
         }
 
         public string GetGzipIndexFilename()

@@ -20,16 +20,24 @@ namespace lib7Zip.Native
     /// </summary>
     public sealed class NativeItemStream : Stream
     {
+        /// <summary>
+        /// The <see cref="Exception.HResult"/> of the IOException a read throws when 7-Zip can't decode the data it read:
+        /// S_FALSE, as 7-Zip reports a data error. For example, an NTFS-compressed unit or a WOF chunk that doesn't
+        /// decompress. Any other failure, such as an error reading the image, has another HRESULT.
+        /// </summary>
+        public const int DataError = 1;
+
         readonly ItemStreamHandle handle;
         readonly long length;
         long position;
         readonly Action? onDispose;
 
-        //The archive's Read/Seek callbacks are delegates it owns; the native archive calls them for as long as
-        //this item stream can read, so the managed archive must stay reachable until this stream is gone.
-        readonly SevenZipNativeArchive owner;
+        //The owner of the Read/Seek callbacks the native stream reads through (the archive, or a WofDecoder's source).
+        //Native code calls them for as long as this item stream can read, so the owner must stay reachable until this
+        //stream is gone.
+        readonly object owner;
 
-        internal NativeItemStream(ItemStreamHandle itemStreamHandle, long length, Action? onDispose, SevenZipNativeArchive owner)
+        internal NativeItemStream(ItemStreamHandle itemStreamHandle, long length, Action? onDispose, object owner)
         {
             handle = itemStreamHandle;
             this.length = length;
@@ -63,7 +71,7 @@ namespace lib7Zip.Native
                 hr = SevenZip_ItemRead(handle, (IntPtr)(p + offset), (uint)count, out processed);
             }
             GC.KeepAlive(owner);   //its Read/Seek callbacks ran during the native call
-            if (hr != 0) throw new IOException($"lib7zNative SevenZip_ItemRead failed: 0x{hr:X8}");
+            if (hr != 0) throw new IOException($"lib7zNative SevenZip_ItemRead failed: 0x{hr:X8}", hr);
 
             position += (int)processed;
             return (int)processed;
