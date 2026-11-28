@@ -53,6 +53,10 @@ namespace libDokan.VFS
         /// null for ordinary files and folders.</summary>
         public FileSystemEntry? StreamHost { get; private set; }
 
+        /// <summary>A stream FindStreams leaves out, though it still opens by name, as Windows serves the Cloud Files
+        /// platform's own streams inside a sync root.</summary>
+        public bool Unlisted { get; init; }
+
         //serialises writers of alternateStreams (adding a stream is rare: once per stream, while the tree is built)
         static readonly object AlternateStreamsWriteLock = new();
 

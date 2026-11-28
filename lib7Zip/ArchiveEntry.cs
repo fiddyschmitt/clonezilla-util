@@ -46,6 +46,12 @@ namespace lib7Zip
         [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
         public bool MissingData;
 
+        //An alternate data stream Windows serves only by name: no listing shows it (dir /r, Get-Item -Stream *), so copies
+        //leave it behind, but a program can still open it. The Cloud Files platform's own streams inside a sync root are
+        //like that (see CloudFilesStreams). Worked out from the list on every run, so not cached.
+        [System.Text.Json.Serialization.JsonIgnore]
+        public bool Unlisted;
+
         //7-Zip's kpidINode: for NTFS, the file's MFT record number, which its alternate data streams share. -1 when the
         //handler reports none. Known only when the list comes from 7-Zip, not from the cached file list, which doesn't
         //hold it.

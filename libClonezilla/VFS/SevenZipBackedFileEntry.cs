@@ -24,7 +24,7 @@ namespace clonezilla_util.VFS
             PathInArchive = "";
         }
 
-        public SevenZipBackedFileEntry(ArchiveEntry archiveEntry, Folder? parent, IExtractor extractor) : base(Path.GetFileName(archiveEntry.Path), parent)
+        public SevenZipBackedFileEntry(ArchiveEntry archiveEntry, Folder? parent, IExtractor extractor) : base(ArchivePath.GetFileName(archiveEntry.Path), parent)
         {
             Extractor = extractor;
 

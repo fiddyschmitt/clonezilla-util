@@ -303,7 +303,7 @@ namespace clonezilla_util
                                 if (cachedList != null)
                                 {
                                     filesInArchive = cachedList
-                                        .Where(entry => !Path.GetFileName(entry.Path).Equals("desktop.ini", StringComparison.OrdinalIgnoreCase))
+                                        .Where(entry => !ArchivePath.GetFileName(entry.Path).Equals("desktop.ini", StringComparison.OrdinalIgnoreCase))
                                         .ToList();
                                 }
                                 else
@@ -330,7 +330,10 @@ namespace clonezilla_util
                                 {
                                     foreach (var archiveEntry in filesInArchive)
                                     {
-                                        var filenameIncludingPartition = Path.Combine(container.ContainerName, partitionName, archiveEntry.Path);
+                                        //a stream Windows lists nowhere (the Cloud Files platform's own) isn't listed here either
+                                        if (archiveEntry.Unlisted) continue;
+
+                                        var filenameIncludingPartition = ArchivePath.Join(container.ContainerName, partitionName, archiveEntry.Path);
 
                                         Console.Write(filenameIncludingPartition);
                                         if (listContentsOptions.UseNullSeparator)
@@ -607,10 +610,22 @@ namespace clonezilla_util
                     List<ArchiveEntry> SelectMatches(IEnumerable<ArchiveEntry> files) => files
                         .Where(e => !e.IsFolder)
                         .Where(e => !e.IsAltStream)   //a stream follows its file instead (ExtractAlternateStreams)
-                        .Where(e => !Path.GetFileName(e.Path).Equals("desktop.ini", StringComparison.OrdinalIgnoreCase))
+                        .Where(e => !ArchivePath.GetFileName(e.Path).Equals("desktop.ini", StringComparison.OrdinalIgnoreCase))
                         .Where(e => IsExtractableToFile(e.Path))
-                        .Where(e => filter.Matches(Path.Combine(containerName, partitionName, e.Path)))
+                        .Where(e => filter.Matches(ArchivePath.Join(containerName, partitionName, e.Path)))
                         .ToList();
+
+                    //A file whose name has a ':' (legal on Linux) can't be written on Windows: the name would make it a
+                    //stream of another file. Such files are skipped, so say how many, rather than leave them out silently.
+                    void ReportUnwritableNames(IEnumerable<ArchiveEntry> files)
+                    {
+                        var skipped = files.Count(e => !e.IsFolder && !e.IsAltStream && e.Path.Contains(':')
+                                                       && filter.Matches(ArchivePath.Join(containerName, partitionName, e.Path)));
+                        if (skipped > 0)
+                        {
+                            Log.Warning($"[{containerName}] [{partitionName}] Skipped {skipped:N0} file(s) whose names contain ':', which Windows can't use in a file name. The mount serves them under their names.");
+                        }
+                    }
 
                     IExtractor? extractor = null;
                     try
@@ -625,6 +640,7 @@ namespace clonezilla_util
                         {
                             allEntries = UnavailableEntries.Exclude(allEntries, $"[{containerName}] [{partitionName}]");
                             matches = SelectMatches(allEntries);
+                            ReportUnwritableNames(allEntries);
                             if (matches.Count == 0)
                             {
                                 Log.Information($"[{containerName}] [{partitionName}] No files matched.");
@@ -648,7 +664,11 @@ namespace clonezilla_util
 
                         //not cached: list through the extractor, which also caches the list for next time, as list does
                         allEntries ??= UnavailableEntries.Exclude(partition.GetFilesInPartition(fileListProvider).ToList(), $"[{containerName}] [{partitionName}]");
-                        matches ??= SelectMatches(allEntries);
+                        if (matches == null)
+                        {
+                            matches = SelectMatches(allEntries);
+                            ReportUnwritableNames(allEntries);
+                        }
 
                         if (matches.Count == 0)
                         {
@@ -784,15 +804,16 @@ namespace clonezilla_util
         //only for a file or folder this extract wrote. Returns how many streams failed.
         //
         //The streams of NTFS's own [SYSTEM] metafiles are its internals - $BadClus:$Bad is as long as the whole volume -
-        //so they stay out. An output file system without streams (FAT, exFAT) keeps the files and drops their streams,
-        //as Windows does when it copies to one.
+        //so they stay out. So do the streams Windows lists nowhere (ArchiveEntry.Unlisted), which a Windows copy leaves
+        //behind. An output file system without streams (FAT, exFAT) keeps the files and drops their streams, as Windows
+        //does when it copies to one.
         private static long ExtractAlternateStreams(string name, List<ArchiveEntry> allEntries, IExtractor extractor,
             System.Collections.Concurrent.ConcurrentDictionary<string, (string Destination, ArchiveEntry Entry)> extracted,
             string? partitionOutputFolder, string outputRootFull)
         {
             var hosts = new List<StreamHost>();
             foreach (var streams in allEntries
-                .Where(e => e.IsAltStream && !e.Path.StartsWith(@"[SYSTEM]\", StringComparison.Ordinal))
+                .Where(e => e.IsAltStream && !e.Unlisted && !e.Path.StartsWith(@"[SYSTEM]\", StringComparison.Ordinal))
                 .GroupBy(e => ArchiveEntry.SplitAltStreamPath(e.Path).HostPath, StringComparer.Ordinal))
             {
                 if (extracted.TryGetValue(streams.Key, out var file))
@@ -855,7 +876,7 @@ namespace clonezilla_util
         //Real files - including NTFS $-metafiles - are kept.
         private static bool IsExtractableToFile(string archivePath)
         {
-            var leaf = Path.GetFileName(archivePath);
+            var leaf = ArchivePath.GetFileName(archivePath);
             if (leaf is "." or "..") return false;
             if (archivePath.Contains(':')) return false;
             if (Path.IsPathRooted(archivePath)) return false;   //a rooted archive name would escape the output root

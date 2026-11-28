@@ -78,7 +78,7 @@ namespace libClonezilla.Partitions
         public IEnumerable<ArchiveEntry> GetFilesInPartition(IFileListProvider fileListProvider)
         {
             //a micro-optimisation to stop Windows from requesting this file and causing a lot of unecessary IO
-            static bool IsDesktopIni(ArchiveEntry archiveEntry) => Path.GetFileName(archiveEntry.Path).Equals("desktop.ini", StringComparison.OrdinalIgnoreCase);
+            static bool IsDesktopIni(ArchiveEntry archiveEntry) => ArchivePath.GetFileName(archiveEntry.Path).Equals("desktop.ini", StringComparison.OrdinalIgnoreCase);
 
             var cached = PartitionCache?.GetFileList();
             if (cached != null) return cached.Where(archiveEntry => !IsDesktopIni(archiveEntry));

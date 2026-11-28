@@ -850,7 +850,8 @@ namespace libDokan
         /// <summary>
         /// A file's or folder's streams as NTFS lists them (FindFirstStreamW: dir /r, Get-Item -Stream *): a file's own data
         /// as "::$DATA", then each alternate data stream as ":name:$DATA". A folder has no data of its own, so it lists only
-        /// its alternate streams, if any. Asked about a stream, it lists the streams of that stream's file.
+        /// its alternate streams, if any. Asked about a stream, it lists the streams of that stream's file. An unlisted
+        /// stream (<see cref="FileSystemEntry.Unlisted"/>) is left out, as Windows leaves it out.
         /// </summary>
         public NtStatus ListStreams(string fileName, out List<(string Name, long Length)> streams)
         {
@@ -864,6 +865,7 @@ namespace libDokan
                 if (entry is FileEntry file) streams.Add(("::$DATA", file.Length));
                 foreach (var stream in entry.AlternateStreams)
                 {
+                    if (stream.Unlisted) continue;
                     streams.Add(($":{stream.Name}:$DATA", stream.Length));
                 }
                 return DokanResult.Success;

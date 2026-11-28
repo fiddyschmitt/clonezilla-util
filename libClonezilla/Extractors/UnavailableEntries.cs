@@ -14,7 +14,7 @@ namespace libClonezilla.Extractors
     ///
     /// It also reports the entries whose data isn't all in the image (<see cref="ArchiveEntry.MissingData"/>). Those are
     /// served, reading zeros where their data is missing, so every run says how many there are, and the log file lists
-    /// them.
+    /// them. And it marks the streams Windows serves only by name (<see cref="CloudFilesStreams"/>).
     /// </summary>
     public static class UnavailableEntries
     {
@@ -22,6 +22,7 @@ namespace libClonezilla.Extractors
         {
             var kept = ExcludeUnavailable(entries, logPrefix);
             ReportMissingData(kept, logPrefix);
+            CloudFilesStreams.Mark(kept);
             return kept;
         }
 

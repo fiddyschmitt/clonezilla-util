@@ -38,4 +38,9 @@
     <ProjectReference Include="..\libClonezilla\libClonezilla.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- what Windows read from the NTFS features image's volumes before it was imaged (NtfsFeaturesImageTests) -->
+    <None Update="Ntfs\NtfsFeaturesImage\*" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
 </Project>

@@ -216,7 +216,7 @@ namespace libClonezilla.Partitions
                                             virtualFolderPath = virtualFolderPath[..^2];
                                         }
 
-                                        var name = Path.GetFileName(virtualFolderPath);
+                                        var name = ArchivePath.GetFileName(virtualFolderPath);
                                         newEntry = new Folder(name, null)
                                         {
                                             Created = archiveEntry.Created,
@@ -224,17 +224,16 @@ namespace libClonezilla.Partitions
                                             Accessed = archiveEntry.Accessed,
                                         };
 
-                                        containingFolder = Path.GetDirectoryName(virtualFolderPath) ?? throw new Exception($"Could not get parent directory for: {virtualFolderPath}");
+                                        containingFolder = ArchivePath.GetDirectoryName(virtualFolderPath);
                                         pathInArchive = virtualFolderPath;
                                     }
                                     else
                                     {
                                         var virtualFilePath = archiveEntry.Path;
 
-                                        var name = Path.GetFileName(virtualFilePath);
                                         newEntry = new SevenZipBackedFileEntry(archiveEntry, null, extractor);
 
-                                        containingFolder = Path.GetDirectoryName(virtualFilePath) ?? throw new Exception($"Could not get parent directory for: {virtualFilePath}");
+                                        containingFolder = ArchivePath.GetDirectoryName(virtualFilePath);
                                         pathInArchive = virtualFilePath;
                                     }
 
@@ -273,10 +272,10 @@ namespace libClonezilla.Partitions
             {
                 if (folderLookup.TryGetValue(folderPath, out var existing)) return existing;
 
-                var folder = new Folder(Path.GetFileName(folderPath), null);
+                var folder = new Folder(ArchivePath.GetFileName(folderPath), null);
                 folderLookup[folderPath] = folder;
                 synthesisedFolders.Add(folder);
-                folder.Parent = GetOrCreateFolder(Path.GetDirectoryName(folderPath) ?? "");
+                folder.Parent = GetOrCreateFolder(ArchivePath.GetDirectoryName(folderPath));
                 return folder;
             }
 
@@ -331,7 +330,7 @@ namespace libClonezilla.Partitions
                     continue;
                 }
 
-                host.AddAlternateStream(new SevenZipBackedFileEntry(archiveEntry, null, extractor) { Name = streamName });
+                host.AddAlternateStream(new SevenZipBackedFileEntry(archiveEntry, null, extractor) { Name = streamName, Unlisted = archiveEntry.Unlisted });
             }
 
             if (orphaned > 0)

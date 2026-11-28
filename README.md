@@ -23,7 +23,9 @@ Now run the following command:
 
 A virtual drive is created, containing all the files in the Clonezilla archive. (`--mount` also accepts an existing, empty folder on an NTFS volume, such as `--mount C:\mnt\backup`. Leave it out to have a free drive letter chosen for you.)
 
-NTFS alternate data streams are served as streams, as Windows serves them: `dir /r` lists them, and `file.txt:streamname` opens one.
+NTFS alternate data streams are served as streams, as Windows serves them: `dir /r` lists them, and `file.txt:streamname` opens one. Inside a OneDrive (or other Cloud Files) sync folder, Windows lists none of the sync platform's own `${3D0CE612-…}` streams but still opens them by name, so the mount does the same, and `list` and `extract` leave them out.
+
+On a Linux file system, a `:` is just part of a name: `list` shows such a file, and the mount opens it by its name. `extract` skips it, since Windows can't create a file with that name (it would be a stream of another file).
 
 Files that Windows compressed with `compact /exe` or CompactOS (WOF compression) are served decompressed. A file whose content isn't in the image at all is left out, and the log says how many were. That covers online-only cloud files (such as OneDrive's Files On-Demand) that were never downloaded, and WIMBoot files backed by an external `.wim`. `list` and `extract` leave them out too.
 
