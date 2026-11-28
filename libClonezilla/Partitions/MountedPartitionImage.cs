@@ -51,7 +51,7 @@ namespace libClonezilla.Partitions
 
             if (desiredContent == DesiredContent.ImageFiles)
             {
-                VhdxFileEntry = CreateVhdxFileEntry(partition, imagesFolder);
+                (VhdxFileEntry, VhdxIsForBitLocker) = CreateVhdxFileEntry(partition, imagesFolder);
             }
 
             if (desiredContent == DesiredContent.Files)
@@ -71,48 +71,64 @@ namespace libClonezilla.Partitions
 
         public FileEntry ImageFileEntry { get; }
 
-        /// <summary>For a BitLocker partition served by mount-as-image-files: the partition as a .vhdx disk. Null otherwise.</summary>
+        /// <summary>For a BitLocker partition served by mount-as-image-files (or any partition, with
+        /// <see cref="VhdxForEveryPartition"/>): the partition as a .vhdx disk. Null otherwise.</summary>
         public FileEntry? VhdxFileEntry { get; }
+
+        /// <summary>Whether <see cref="VhdxFileEntry"/> is served because the partition is encrypted with BitLocker.</summary>
+        public bool VhdxIsForBitLocker { get; }
+
+        /// <summary>
+        /// A diagnostic (mount-as-image-files --vhdx-all): serve every partition as a .vhdx too, so Windows can attach it
+        /// and read its files with its own drivers, to compare with what the mount serves. Set before partitions mount.
+        /// </summary>
+        public static bool VhdxForEveryPartition { get; set; }
 
         //7-Zip can't open a BitLocker volume, but Windows can once the partition is a disk it can attach: the .img's bytes
         //on a GPT disk (see GptPartitionDisk), in a VHDX. Windows then shows the volume locked and offers to unlock it.
         //Read-only, like everything served. Telling BitLocker apart reads the partition's first sector; by now the
         //partition's index is built, so that costs one cached span. (FixedVhd can wrap the same disk as a .vhd, up to
         //2040 GiB; only the .vhdx is served.)
-        static FileEntry? CreateVhdxFileEntry(Partition partition, Folder folder)
+        static (FileEntry? Entry, bool BitLocker) CreateVhdxFileEntry(Partition partition, Folder folder)
         {
             var name = $"[{partition.Container.ContainerName}] [{partition.PartitionName}]";
 
             //the readers' view is positional whatever the source, so these reads go through the same gate as the .img's
-            if (partition.ImageForReaders is not IPositionalReader image) return null;
+            if (partition.ImageForReaders is not IPositionalReader image) return (null, false);
 
+            bool bitLocker;
             try
             {
-                if (!BitLockerVolume.IsVolume(image)) return null;
+                bitLocker = BitLockerVolume.IsVolume(image);
             }
             catch (Exception ex)
             {
                 Log.Warning($"{name} Could not read the partition's first sector to tell whether it is encrypted with BitLocker ({ex.Message}); serving it as an image only.");
-                return null;
+                return (null, false);
             }
+            if (!bitLocker && !VhdxForEveryPartition) return (null, false);
 
             var identity = $"{partition.Container.ContainerName}\\{partition.PartitionName}";
             var disk = new GptPartitionDisk(image, identity, partition.PartitionName);
             if (!FixedVhdx.Fits(disk.Length))
             {
-                Log.Warning($"{name} The partition is encrypted with BitLocker, but at {image.Length.BytesToString()} it is larger than a VHDX can hold (64 TiB), so it is served as an image only.");
-                return null;
+                var what = bitLocker ? "The partition is encrypted with BitLocker, but at" : "At";
+                Log.Warning($"{name} {what} {image.Length.BytesToString()} the partition is larger than a VHDX can hold (64 TiB), so it is served as an image only.");
+                return (null, false);
             }
 
             var vhdxFilename = $"{partition.PartitionName}.vhdx";
-            Log.Information($"{name} The partition is encrypted with BitLocker, which 7-Zip can't open. Serving it as {vhdxFilename} too, for Windows to attach and unlock.");
-            return new StreamBackedFileEntry(vhdxFilename, folder, new PositionalCursorStream(FixedVhdx.Create(disk, identity)))
+            Log.Information(bitLocker
+                ? $"{name} The partition is encrypted with BitLocker, which 7-Zip can't open. Serving it as {vhdxFilename} too, for Windows to attach and unlock."
+                : $"{name} Serving it as {vhdxFilename} too (--vhdx-all), for Windows to attach and read with its own drivers.");
+            var entry = new StreamBackedFileEntry(vhdxFilename, folder, new PositionalCursorStream(FixedVhdx.Create(disk, identity)))
             {
                 Created = DateTime.Now,
                 Accessed = DateTime.Now,
                 Modified = DateTime.Now,
                 ReadOnly = true
             };
+            return (entry, bitLocker);
         }
 
         //partitionFolder: the folder serving the partition's root, which holds any streams of the root folder itself

@@ -18,5 +18,8 @@ namespace clonezilla_util.CL.Verbs
 
         [Option("no-explorer", HelpText = "Do not open an Explorer window at the mount point once mounting completes. Explorer is shown by default; automation (e.g. the test suite) passes this to avoid opening a window per mount.", Required = false)]
         public bool NoExplorer { get; set; }
+
+        [Option("vhdx-all", Hidden = true, HelpText = "Diagnostic: serve every partition as a .vhdx too, not only BitLocker ones, so Windows can attach it and read it with its own drivers (to compare with what the mount serves).", Required = false)]
+        public bool VhdxForEveryPartition { get; set; }
     }
 }
