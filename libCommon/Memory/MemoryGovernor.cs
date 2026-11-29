@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Runtime;
 using System.Threading;
 using libCommon.Logging;
 using Serilog;
@@ -241,6 +242,67 @@ namespace libCommon.Memory
                 Log.Warning($"Out of memory for the decode cache: serving reads without caching them, which is slower ({n:N0} so far). Closing other programs will help.");
         }
 
+        // ---- out of memory in a read -----------------------------------------------------------------
+
+        /// <summary>How many times CachingStream tries a read again after it ran out of memory, before failing it.</summary>
+        public const int OutOfMemoryRetries = 7;
+
+        /// <summary>Test seam: the wait after a read's first out-of-memory failure. Each later wait is twice as long:
+        /// 100 ms to 6.4 s, 12.7 s in all, well inside the 120 s the Dokan read watchdog allows without decode progress.</summary>
+        internal int OutOfMemoryFirstWaitMs = 100;
+
+        long oomRetries, lastOomWarningTick = -AllocWarningEveryMs, lastOomCollectTick = long.MinValue / 2;
+
+        /// <summary>Reads tried again after running out of memory, since the start.</summary>
+        public long OutOfMemoryRetryCount => Interlocked.Read(ref oomRetries);
+
+        /// <summary>
+        /// A read ran out of memory, and CachingStream will try it again. On 2026-11-29, with the machine's commit
+        /// exhausted, the cache was already serving reads uncached (CountAllocationFailure) when ZstdSharp could not
+        /// allocate its decoder's window, about 2 MiB, which every read allocates afresh: 2 reads failed. This frees
+        /// what the process can - every cache down to its last <see cref="FloorSlots"/> spans and the buffer pool's
+        /// idle arrays, then a collection that gives the freed pages back to Windows - and waits, twice as long each
+        /// attempt, so that a read when memory runs out is slower rather than failed.
+        /// Call with no lock held: this takes registryLock and sleeps.
+        /// </summary>
+        public void RecoverFromOutOfMemory(int attempt)
+        {
+            long n = Interlocked.Increment(ref oomRetries);
+            int waitMs = OutOfMemoryFirstWaitMs << Math.Clamp(attempt, 0, 16);
+
+            //Best effort, and never throws: the new pool and the log lines need a little memory themselves, and a
+            //failure here would end the caller's retries. Shedding comes first because it allocates nothing.
+            try
+            {
+                //below the floor too: a failed read is worse than a cache that refills
+                long freed = 0;
+                lock (registryLock)
+                {
+                    while (EvictGlobalOldest(4 * EvictBatchBytes, 0, out long f) && f > 0) freed += f;
+                }
+                Buffers.BufferPool.ReleaseIdle();
+
+                //at most one collection a second: a dozen readers can run out of memory together
+                long now = Environment.TickCount64, lastCollect = Interlocked.Read(ref lastOomCollectTick);
+                if (now - lastCollect >= 1000 && Interlocked.CompareExchange(ref lastOomCollectTick, now, lastCollect) == lastCollect)
+                {
+                    GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
+                    GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+                }
+
+                TelemetryLog.Logger.Information($"MEM out of memory in a read (attempt {attempt + 1} of {OutOfMemoryRetries + 1}): freed {Fmt(freed)} of cache; trying again in {waitMs} ms");
+                long lastWarning = Interlocked.Read(ref lastOomWarningTick);
+                if (now - lastWarning >= AllocWarningEveryMs && Interlocked.CompareExchange(ref lastOomWarningTick, now, lastWarning) == lastWarning)
+                    Log.Warning($"Out of memory while reading: freed {Fmt(freed)} of the decode cache and trying again ({n:N0} so far). Reads are slower until memory is free. Closing other programs will help.");
+            }
+            catch (OutOfMemoryException)
+            {
+                //the wait below still gives the machine time
+            }
+
+            if (waitMs > 0) Thread.Sleep(waitMs);
+        }
+
         // ---- eviction (under registryLock) -----------------------------------------------------------
 
         //Evicts from the instance holding the globally-oldest span, leaving the caches at least keepBytes in all.
@@ -346,6 +408,7 @@ namespace libCommon.Memory
             var s = lastSample;
             long live = Interlocked.Read(ref liveNativeBytes);
             long over = Interlocked.Read(ref overReserveAdmits);
+            long oom = Interlocked.Read(ref oomRetries);
 
             long cached = 0; int slots = 0; int streams = 0; bool evictable = false;
             lock (registryLock)
@@ -390,7 +453,7 @@ namespace libCommon.Memory
             TelemetryLog.Logger.Information(
                 $"MEM {state}: avail {Fmt(s.AvailPhys)}, file cache {Fmt(s.FileCache)}, commit avail {Fmt(s.AvailPageFile)}, headroom {Fmt(headroom)} (reserve {Fmt(reserveBytes)}) | cache {Fmt(cached)} in {streams} stream(s), {slots} slots | " +
                 $"in-flight {Fmt(inFlight)} | pool out {Fmt(Buffers.RentedOutBytes)} | {elapsed / 1000}s: hits {h:N0} misses {m:N0} evicted {ev:N0} ({Fmt(evb)}) " +
-                $"redecodes {rd:N0} over-reserve {over:N0} gen2 {gen2} | ws {Fmt(ws)} private {Fmt(priv)}");
+                $"redecodes {rd:N0} over-reserve {over:N0}{(oom > 0 ? $" oom-retries {oom:N0}" : "")} gen2 {gen2} | ws {Fmt(ws)} private {Fmt(priv)}");
 
             lastReportTick = now;
             lastState = state;

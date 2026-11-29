@@ -84,6 +84,8 @@ namespace clonezilla_util_tests.Memory
 
         public int DecodeDelayMs;
         public int ThrowEveryNth;   // 0 = never
+        public Func<int, bool>? ThrowOutOfMemoryWhen;   // given the decode's number (from 1): run out of memory, as ZstdSharp did
+        public ManualResetEventSlim? EnteredDecode;     // set when a decode begins
         public long ShortSpanStart = -1;   // a decode starting here returns ShortBy fewer bytes (the source "ended early")
         public int ShortBy;
         public readonly ConcurrentDictionary<long, int> DecodesPerSpan = new();
@@ -100,6 +102,8 @@ namespace clonezilla_util_tests.Memory
             long spanStart = position - (position % SpanSize);
             DecodesPerSpan.AddOrUpdate(spanStart, 1, (_, v) => v + 1);
             int idx = Interlocked.Increment(ref decodeCounter);
+            EnteredDecode?.Set();
+            if (ThrowOutOfMemoryWhen?.Invoke(idx) == true) throw new OutOfMemoryException("injected: no memory for a decoder");
             if (ThrowEveryNth > 0 && idx % ThrowEveryNth == 0) throw new IOException("injected decode failure");
             if (DecodeDelayMs > 0) Thread.Sleep(DecodeDelayMs);
             for (int i = 0; i < n; i++) buffer[offset + i] = ByteAt(position + i);
@@ -134,6 +138,7 @@ namespace clonezilla_util_tests.Memory
         long pos;
 
         public int DecodeDelayMs;
+        public int ThrowOutOfMemoryTimes;             //the next this-many reads run out of memory
         public ManualResetEventSlim? EnteredDecode;   //set when a real decode read begins (lock-split test)
         public readonly ConcurrentDictionary<long, int> DecodesPerSpan = new();
 
@@ -153,6 +158,7 @@ namespace clonezilla_util_tests.Memory
             long spanStart = pos - (pos % SpanSize);
             DecodesPerSpan.AddOrUpdate(spanStart, 1, (_, v) => v + 1);
             EnteredDecode?.Set();
+            if (ThrowOutOfMemoryTimes > 0) { ThrowOutOfMemoryTimes--; throw new OutOfMemoryException("injected: no memory for a decoder"); }
             if (DecodeDelayMs > 0) Thread.Sleep(DecodeDelayMs);
             for (int i = 0; i < n; i++) buffer[offset + i] = FakePositionalSource.ByteAt(pos + i);
             pos += n;
@@ -171,6 +177,46 @@ namespace clonezilla_util_tests.Memory
         public override bool CanSeek => true;
         public override bool CanWrite => false;
         public override void Flush() { }
+        public override void SetLength(long v) => throw new NotSupportedException();
+        public override void Write(byte[] b, int o, int c) => throw new NotSupportedException();
+    }
+
+    /// <summary>When the decoders a <see cref="FakeSequentialSource"/> factory makes run out of memory. Shared by all
+    /// of them, as a restart stream replaces its decoder.</summary>
+    sealed class SequentialFailurePlan
+    {
+        public int FailuresLeft;
+        public long FailPast = -1;   // a read that would go past this position fails, once the decoder has advanced past it
+    }
+
+    /// <summary>A forward-only decoder (CanSeek false), as a restart stream wraps: same deterministic content. A failing
+    /// read first advances, as a real decoder that got partway does, so a caller that reads on gets shifted bytes.</summary>
+    sealed class FakeSequentialSource(long length, SequentialFailurePlan plan) : Stream
+    {
+        long pos;
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            if (pos >= length) return 0;
+            int n = (int)Math.Min(count, length - pos);
+            if (plan.FailuresLeft > 0 && pos + n > plan.FailPast)
+            {
+                plan.FailuresLeft--;
+                pos = Math.Min(Math.Max(pos, plan.FailPast) + 1, length);
+                throw new OutOfMemoryException("injected: the decoder ran out of memory partway");
+            }
+            for (int i = 0; i < n; i++) buffer[offset + i] = FakePositionalSource.ByteAt(pos + i);
+            pos += n;
+            return n;
+        }
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => pos; set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override long Seek(long o, SeekOrigin r) => throw new NotSupportedException();
         public override void SetLength(long v) => throw new NotSupportedException();
         public override void Write(byte[] b, int o, int c) => throw new NotSupportedException();
     }

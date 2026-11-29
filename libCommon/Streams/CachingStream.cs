@@ -129,7 +129,42 @@ namespace libCommon.Streams
         }
 
         //Absolute positional read: carries its own position, touches no shared cursor.
+        //
+        //A read that runs out of memory is tried again, after the governor has freed what it can and waited
+        //(2026-11-29: with the machine's commit exhausted, ZstdSharp could not allocate a decoder for a read, and 2 reads
+        //failed). The whole read is tried again, so it may now hit a span another reader decoded meanwhile. The retry
+        //waits in the catch block, not in an exception filter: a filter runs before the failed attempt's finally blocks,
+        //so it would wait with that attempt's locks, reservation and buffers still held.
         public int ReadAt(long readPosition, byte[] buffer, int offset, int count)
+        {
+            //caches can be stacked (a stream read through another's decode on this thread): only the outermost retries,
+            //so one read waits through one set of retries, and the inner read is tried again as part of it
+            if (tReadDepth > 0) return ReadOnce(readPosition, buffer, offset, count);
+
+            tReadDepth++;
+            try
+            {
+                for (int attempt = 0; ; attempt++)
+                {
+                    try
+                    {
+                        return ReadOnce(readPosition, buffer, offset, count);
+                    }
+                    catch (OutOfMemoryException) when (attempt < MemoryGovernor.OutOfMemoryRetries && !disposed)
+                    {
+                        governor.RecoverFromOutOfMemory(attempt);
+                    }
+                }
+            }
+            finally
+            {
+                tReadDepth--;
+            }
+        }
+
+        [ThreadStatic] static int tReadDepth;
+
+        int ReadOnce(long readPosition, byte[] buffer, int offset, int count)
         {
             return concurrent
                 ? ReadAtConcurrent(readPosition, buffer, offset, count)
@@ -192,10 +227,11 @@ namespace libCommon.Streams
                 int spanLen = (int)(spanEnd - spanStart);
                 NativeBlock? block = null;
                 byte[]? staging = null;
-                bool published = false;
+                bool admitted = false, published = false;
                 try
                 {
                     governor.Admit(spanLen);                          //reserve BEFORE allocating; may evict globally (never this in-flight slot)
+                    admitted = true;                                  //Admit can run out of memory too, before it reserves anything
                     staging = Buffers.BufferPool.Rent(spanLen);
                     int got = ((IPositionalReader)BaseStream).ReadAt(spanStart, staging, 0, spanLen);
                     Interlocked.Increment(ref DecodeProgress);        //watchdog progress signal
@@ -238,7 +274,7 @@ namespace libCommon.Streams
                     if (!published)
                     {
                         if (block != null) block.Free();          //releases the block's `got`
-                        else governor.Release(spanLen);           //reservation never consumed by a block
+                        else if (admitted) governor.Release(spanLen);   //reservation never consumed by a block
                     }
                     throw;
                 }
