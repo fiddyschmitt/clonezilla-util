@@ -94,7 +94,7 @@ namespace clonezilla_util_tests.Mount
                     if (firstMissing != null && sinceMountComplete.Elapsed > mountExposureGrace)
                     {
                         Assert.Fail($"The exe reported 'Mounting complete' but '{firstMissing}' is still absent after {mountExposureGrace.TotalSeconds:N0}s. "
-                                  + "A file missing after mount completion will never appear - check the exe log (bin\\...\\logs\\clonezilla-util-*.log) for a partition that failed to open or a listing error.");
+                                  + "A file missing after mount completion will never appear - check the exe log (logs\\clonezilla-util-*.log beside the exe under test) for a partition that failed to open or a listing error.");
                     }
                     if (mount.SinceLaunch.Elapsed > mount.MaxWait)
                     {

@@ -20,7 +20,7 @@
          LZMA2-chunk checkpoint index + multi-block native index for xz; zran checkpoint index for
          gzip). NB consumed as packages, not ProjectReferences - a ProjectReference across
          solutions broke VS single-file publish. -->
-    <PackageReference Include="ZstdSeekable" Version="0.4.0" />
+    <PackageReference Include="ZstdSeekable" Version="0.5.1" />
     <PackageReference Include="XzSeekable" Version="0.2.0" />
     <PackageReference Include="GzipSeekable" Version="0.1.0" />
   </ItemGroup>
@@ -31,6 +31,11 @@
     <ProjectReference Include="..\libCommon\libCommon.csproj" />
     <ProjectReference Include="..\libDokan\libDokan.csproj" />
     <ProjectReference Include="..\libPartclone\libPartclone.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- NtfsMissingData's MFT parsing and the item stream's zero-filling are unit-tested directly from the test project -->
+    <InternalsVisibleTo Include="clonezilla-util_tests" />
   </ItemGroup>
 
 </Project>

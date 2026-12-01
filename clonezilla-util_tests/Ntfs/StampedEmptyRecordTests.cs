@@ -10,7 +10,7 @@ namespace clonezilla_util_tests.Ntfs
     [DoNotParallelize]
     public class StampedEmptyRecordTests : ExeTestBase
     {
-        const string Image = @"E:\clonezilla-util-test resources\drive images\ddrescue backups (even includes deleted)\2021-12-28_pb-devops1_sda1.img";
+        internal const string Image = @"E:\clonezilla-util-test resources\drive images\ddrescue backups (even includes deleted)\2021-12-28_pb-devops1_sda1.img";
         const ushort Usn = 7;
 
         //runaway protection only: ~1 min (two listings of a 576 MB image, then extracting it)
@@ -62,7 +62,7 @@ namespace clonezilla_util_tests.Ntfs
         }
 
         //An independent, minimal reading of the MFT layout: boot sector, then record 0's unnamed $DATA runs
-        static (int RecordSize, int BytesPerSector, List<(long Number, long Offset)> Records) LocateMftRecords(byte[] image)
+        internal static (int RecordSize, int BytesPerSector, List<(long Number, long Offset)> Records) LocateMftRecords(byte[] image)
         {
             Assert.IsTrue(image.AsSpan(3, 8).SequenceEqual("NTFS    "u8), "not an NTFS partition");
             var bytesPerSector = BinaryPrimitives.ReadUInt16LittleEndian(image.AsSpan(0x0B));

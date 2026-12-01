@@ -78,6 +78,32 @@ namespace clonezilla_util
             return AppContext.BaseDirectory;
         }
 
+        //The log goes beside the exe, like the cache, so it's in one place whatever folder the exe is run from. It used to go
+        //to "logs\" under the current folder, which left a logs folder wherever the exe was run. Where the exe's folder
+        //can't be written (e.g. under Program Files), it goes to %LOCALAPPDATA%\clonezilla-util\logs instead.
+        static string GetLogFolder()
+        {
+            var besideExe = Path.Combine(GetExeDirectory(), "logs");
+            if (CanWriteTo(besideExe)) return besideExe;
+            return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "clonezilla-util", "logs");
+        }
+
+        static bool CanWriteTo(string folder)
+        {
+            try
+            {
+                Directory.CreateDirectory(folder);
+                var probe = Path.Combine(folder, $"write-test-{Environment.ProcessId}.tmp");
+                File.WriteAllBytes(probe, []);
+                File.Delete(probe);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         //To get the binary to work when using 'Trim unused code', had to add the TrimMode:
         //  <PublishTrimmed>true</PublishTrimmed>
         //  <TrimMode>partial</TrimMode>
@@ -108,9 +134,10 @@ namespace clonezilla_util
                             //progress lines (gh review F47). Telemetry, when enabled, goes to the file only.
                             .WriteTo.Logger(console => console
                                 .Filter.ByExcluding(Matching.WithProperty<bool>(TelemetryLog.Property, telemetry => telemetry))
+                                .Filter.ByExcluding(Matching.WithProperty<bool>(LogFileOnly.Property, fileOnly => fileOnly))
                                 .WriteTo.Console(restrictedToMinimumLevel: LogEventLevel.Information, standardErrorFromLevel: LogEventLevel.Verbose))
                             .WriteTo.Debug(restrictedToMinimumLevel: LogEventLevel.Debug)
-                            .WriteTo.File(@"logs\clonezilla-util-.log", rollingInterval: RollingInterval.Day, restrictedToMinimumLevel: LogEventLevel.Information)
+                            .WriteTo.File(Path.Combine(GetLogFolder(), "clonezilla-util-.log"), rollingInterval: RollingInterval.Day, restrictedToMinimumLevel: LogEventLevel.Information)
                             .CreateLogger();
 
             //A crash on a worker thread still ends the process, but now it is logged first (gh review F56).
@@ -276,7 +303,7 @@ namespace clonezilla_util
                                 if (cachedList != null)
                                 {
                                     filesInArchive = cachedList
-                                        .Where(entry => !Path.GetFileName(entry.Path).Equals("desktop.ini", StringComparison.OrdinalIgnoreCase))
+                                        .Where(entry => !ArchivePath.GetFileName(entry.Path).Equals("desktop.ini", StringComparison.OrdinalIgnoreCase))
                                         .ToList();
                                 }
                                 else
@@ -298,10 +325,15 @@ namespace clonezilla_util
                                     }
                                 }
 
+                                filesInArchive = UnavailableEntries.Exclude(filesInArchive, $"[{container.ContainerName}] [{partitionName}]");
+
                                 {
                                     foreach (var archiveEntry in filesInArchive)
                                     {
-                                        var filenameIncludingPartition = Path.Combine(container.ContainerName, partitionName, archiveEntry.Path);
+                                        //a stream Windows lists nowhere (the Cloud Files platform's own) isn't listed here either
+                                        if (archiveEntry.Unlisted) continue;
+
+                                        var filenameIncludingPartition = ArchivePath.Join(container.ContainerName, partitionName, archiveEntry.Path);
 
                                         Console.Write(filenameIncludingPartition);
                                         if (listContentsOptions.UseNullSeparator)
@@ -359,6 +391,7 @@ namespace clonezilla_util
                 true,
                 mountAsImageOptions.ProcessTrailingNulls);
 
+            libClonezilla.Partitions.MountedPartitionImage.VhdxForEveryPartition = mountAsImageOptions.VhdxForEveryPartition;
             var mounted = libClonezilla.Utility.PopulateVFS(vfs, vfs.Value.RootFolder.Value, containers, DesiredContent.ImageFiles);
 
             //the fallback can land the mount on a different letter than requested
@@ -371,11 +404,15 @@ namespace clonezilla_util
             {
                 var disk = partition.VhdxFileEntry!.FullPath;
                 Console.WriteLine();
-                Console.WriteLine($"{partition.Partition.PartitionName} is encrypted with BitLocker. To open it, attach it from an elevated PowerShell:");
+                Console.WriteLine(partition.VhdxIsForBitLocker
+                    ? $"{partition.Partition.PartitionName} is encrypted with BitLocker. To open it, attach it from an elevated PowerShell:"
+                    : $"To read {partition.Partition.PartitionName} with Windows' own drivers, attach it from an elevated PowerShell:");
                 Console.WriteLine();
                 Console.WriteLine($"    Mount-DiskImage -Access ReadOnly -ImagePath \"{disk}\"");
                 Console.WriteLine();
-                Console.WriteLine($"Windows then shows it as a locked drive: open it and enter the password or recovery key. To detach it: Dismount-DiskImage -ImagePath \"{disk}\"");
+                Console.WriteLine(partition.VhdxIsForBitLocker
+                    ? $"Windows then shows it as a locked drive: open it and enter the password or recovery key. To detach it: Dismount-DiskImage -ImagePath \"{disk}\""
+                    : $"To detach it: Dismount-DiskImage -ImagePath \"{disk}\"");
                 Console.WriteLine();
             }
 
@@ -558,6 +595,7 @@ namespace clonezilla_util
             long totalFiles = 0;
             long totalBytes = 0;
             long failedFiles = 0;
+            long filesMissingData = 0;   //extracted files whose data isn't all in the image (ArchiveEntry.MissingData)
 
             //Destinations already claimed, case-insensitively, across the whole extract. Shared (not
             //per-partition) so --flatten collisions between two partitions are caught too (gh review F11).
@@ -576,10 +614,23 @@ namespace clonezilla_util
 
                     List<ArchiveEntry> SelectMatches(IEnumerable<ArchiveEntry> files) => files
                         .Where(e => !e.IsFolder)
-                        .Where(e => !Path.GetFileName(e.Path).Equals("desktop.ini", StringComparison.OrdinalIgnoreCase))
+                        .Where(e => !e.IsAltStream)   //a stream follows its file instead (ExtractAlternateStreams)
+                        .Where(e => !ArchivePath.GetFileName(e.Path).Equals("desktop.ini", StringComparison.OrdinalIgnoreCase))
                         .Where(e => IsExtractableToFile(e.Path))
-                        .Where(e => filter.Matches(Path.Combine(containerName, partitionName, e.Path)))
+                        .Where(e => filter.Matches(ArchivePath.Join(containerName, partitionName, e.Path)))
                         .ToList();
+
+                    //A file whose name has a ':' (legal on Linux) can't be written on Windows: the name would make it a
+                    //stream of another file. Such files are skipped, so say how many, rather than leave them out silently.
+                    void ReportUnwritableNames(IEnumerable<ArchiveEntry> files)
+                    {
+                        var skipped = files.Count(e => !e.IsFolder && !e.IsAltStream && e.Path.Contains(':')
+                                                       && filter.Matches(ArchivePath.Join(containerName, partitionName, e.Path)));
+                        if (skipped > 0)
+                        {
+                            Log.Warning($"[{containerName}] [{partitionName}] Skipped {skipped:N0} file(s) whose names contain ':', which Windows can't use in a file name. The mount serves them under their names.");
+                        }
+                    }
 
                     IExtractor? extractor = null;
                     try
@@ -589,10 +640,12 @@ namespace clonezilla_util
                         //workers. Each worker parses the filesystem on open, and all eight used to open even for a
                         //single file (gh review F35).
                         List<ArchiveEntry>? matches = null;
-                        var cachedList = partition.PartitionCache?.GetFileList();
-                        if (cachedList != null)
+                        var allEntries = partition.PartitionCache?.GetFileList();
+                        if (allEntries != null)
                         {
-                            matches = SelectMatches(cachedList);
+                            allEntries = UnavailableEntries.Exclude(allEntries, $"[{containerName}] [{partitionName}]");
+                            matches = SelectMatches(allEntries);
+                            ReportUnwritableNames(allEntries);
                             if (matches.Count == 0)
                             {
                                 Log.Information($"[{containerName}] [{partitionName}] No files matched.");
@@ -615,7 +668,12 @@ namespace clonezilla_util
                         }
 
                         //not cached: list through the extractor, which also caches the list for next time, as list does
-                        matches ??= SelectMatches(partition.GetFilesInPartition(fileListProvider));
+                        allEntries ??= UnavailableEntries.Exclude(partition.GetFilesInPartition(fileListProvider).ToList(), $"[{containerName}] [{partitionName}]");
+                        if (matches == null)
+                        {
+                            matches = SelectMatches(allEntries);
+                            ReportUnwritableNames(allEntries);
+                        }
 
                         if (matches.Count == 0)
                         {
@@ -626,6 +684,9 @@ namespace clonezilla_util
                         Log.Information($"[{containerName}] [{partitionName}] Extracting {matches.Count} file(s) to: {outputRoot}");
 
                         var localExtractor = extractor;
+
+                        //what each extracted file became (archive path -> destination), for its streams to follow it
+                        var extracted = new System.Collections.Concurrent.ConcurrentDictionary<string, (string Destination, ArchiveEntry Entry)>(StringComparer.Ordinal);
 
                         //Each iteration owns its own PooledNativeItemStream and reads it on one thread; the
                         //worker pool serialises native access. This is the concurrency model the mount path
@@ -659,14 +720,17 @@ namespace clonezilla_util
                                     var destinationDir = Path.GetDirectoryName(destination);
                                     if (destinationDir != null) Directory.CreateDirectory(destinationDir);
 
-                                    using (var source = localExtractor.Extract(entry.Path))
-                                    using (var fileStream = File.Create(destination))
+                                    //Written whole or not at all: a file that fails to read used to leave an empty
+                                    //or cut-short file behind, looking extracted.
+                                    using (var source = localExtractor.Extract(entry.Path, entry.MissingData))
                                     {
-                                        source.CopyTo(fileStream, Buffers.ARBITRARY_LARGE_SIZE_BUFFER);
+                                        StreamUtility.CopyToFileWhole(source, destination, Buffers.ARBITRARY_LARGE_SIZE_BUFFER);
                                     }
 
                                     TrySetTimestamps(destination, entry);
+                                    extracted[entry.Path] = (destination, entry);
 
+                                    if (entry.MissingData) Interlocked.Increment(ref filesMissingData);
                                     Interlocked.Increment(ref totalFiles);
                                     Interlocked.Add(ref totalBytes, entry.Size);
                                 }
@@ -678,6 +742,11 @@ namespace clonezilla_util
                                     Log.Warning($"[{containerName}] [{partitionName}] Could not extract '{entry.Path}': {ex.Message}");
                                 }
                             });
+
+                        var streamFailures = ExtractAlternateStreams(
+                            $"[{containerName}] [{partitionName}]", allEntries, localExtractor, extracted,
+                            extractOptions.Flatten ? null : Path.Combine(outputRoot, prefix), outputRootFull);
+                        Interlocked.Add(ref failedFiles, streamFailures);
                     }
                     catch (NotAnArchiveException)
                     {
@@ -698,6 +767,11 @@ namespace clonezilla_util
             }
 
             Log.Information($"Extracted {totalFiles} file(s), {totalBytes.BytesToString()}, to: {outputRoot}");
+            if (filesMissingData > 0)
+            {
+                //written, but not whole: the image doesn't hold all of their data (reported when the partition was listed)
+                Log.Warning($"{filesMissingData} of the extracted file(s) have data that isn't in the image, so those parts were written as zeros. The log file lists the partition's files with missing data.");
+            }
             if (failedFiles > 0)
             {
                 //Non-zero exit so a caller/script can tell a partial extract from a clean one (gh review F17).
@@ -730,13 +804,84 @@ namespace clonezilla_util
             }
         }
 
-        //Skip archive entries that can't be written as a distinct file on the host: NTFS alternate data
-        //streams (7z spells them "name:stream", and File.Create would silently write into the base file's
-        //stream), and the '.'/'..' pseudo-entries the NTFS handler emits. Real files - including NTFS
-        //$-metafiles - are kept.
+        //Writes each alternate data stream (NTFS "file:stream") into its extracted file or folder, as a copy on Windows
+        //keeps them: "destination:name". Only after every file is written, since writing a stream creates its file, and
+        //only for a file or folder this extract wrote. Returns how many streams failed.
+        //
+        //The streams of NTFS's own [SYSTEM] metafiles are its internals - $BadClus:$Bad is as long as the whole volume -
+        //so they stay out. So do the streams Windows lists nowhere (ArchiveEntry.Unlisted), which a Windows copy leaves
+        //behind. An output file system without streams (FAT, exFAT) keeps the files and drops their streams, as Windows
+        //does when it copies to one.
+        private static long ExtractAlternateStreams(string name, List<ArchiveEntry> allEntries, IExtractor extractor,
+            System.Collections.Concurrent.ConcurrentDictionary<string, (string Destination, ArchiveEntry Entry)> extracted,
+            string? partitionOutputFolder, string outputRootFull)
+        {
+            var hosts = new List<StreamHost>();
+            foreach (var streams in allEntries
+                .Where(e => e.IsAltStream && !e.Unlisted && !e.Path.StartsWith(@"[SYSTEM]\", StringComparison.Ordinal))
+                .GroupBy(e => ArchiveEntry.SplitAltStreamPath(e.Path).HostPath, StringComparer.Ordinal))
+            {
+                if (extracted.TryGetValue(streams.Key, out var file))
+                {
+                    hosts.Add(new StreamHost(file.Destination, file.Entry, streams.ToList()));
+                    continue;
+                }
+
+                //a folder's streams (the partition root's, for ""), onto a folder this extract created; --flatten keeps no folders
+                if (partitionOutputFolder == null) continue;
+                var folder = Path.GetFullPath(Path.Combine(partitionOutputFolder, streams.Key));
+                if (Directory.Exists(folder) && IsInsideRoot(folder, outputRootFull)) hosts.Add(new StreamHost(folder, null, streams.ToList()));
+            }
+            if (hosts.Count == 0) return 0;
+
+            var streamCount = hosts.Sum(host => host.Streams.Count);
+            if (!VolumeFeatures.SupportsNamedStreams(outputRootFull))
+            {
+                Log.Information($"{name} The output folder's file system has no alternate data streams, so the extracted files' {streamCount:N0} stream(s) were not written.");
+                return 0;
+            }
+
+            long written = 0;
+            long failed = 0;
+            Parallel.ForEach(
+                hosts,
+                new ParallelOptions { MaxDegreeOfParallelism = DetermineExtractor.MountWorkerCount },
+                host =>
+                {
+                    foreach (var stream in host.Streams)
+                    {
+                        try
+                        {
+                            var streamName = ArchiveEntry.SplitAltStreamPath(stream.Path).StreamName;
+                            using var source = extractor.Extract(stream.Path, stream.MissingData);
+                            StreamUtility.CopyToStreamWhole(source, $"{host.Destination}:{streamName}", Buffers.ARBITRARY_LARGE_SIZE_BUFFER);
+                            Interlocked.Increment(ref written);
+                        }
+                        catch (Exception ex)
+                        {
+                            Interlocked.Increment(ref failed);
+                            Log.Warning($"{name} Could not extract the stream '{stream.Path}': {ex.Message}");
+                        }
+                    }
+
+                    //writing a stream updates its file's last-write time
+                    if (host.File != null) TrySetTimestamps(host.Destination, host.File);
+                });
+
+            Log.Information($"{name} Wrote {written:N0} alternate data stream(s) into the extracted files.");
+            return failed;
+        }
+
+        //an extracted file or folder and the alternate data streams to write into it (File is null for a folder)
+        sealed record StreamHost(string Destination, ArchiveEntry? File, List<ArchiveEntry> Streams);
+
+        //Skip archive entries that can't be written as a distinct file on the host: names containing ':' (alternate data
+        //streams are selected out before this and follow their file - see ExtractAlternateStreams; any other ':' would
+        //make File.Create write a stream of a different file), and the '.'/'..' pseudo-entries the NTFS handler emits.
+        //Real files - including NTFS $-metafiles - are kept.
         private static bool IsExtractableToFile(string archivePath)
         {
-            var leaf = Path.GetFileName(archivePath);
+            var leaf = ArchivePath.GetFileName(archivePath);
             if (leaf is "." or "..") return false;
             if (archivePath.Contains(':')) return false;
             if (Path.IsPathRooted(archivePath)) return false;   //a rooted archive name would escape the output root

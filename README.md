@@ -15,13 +15,21 @@ Releases can be found over in the [releases](https://github.com/fiddyschmitt/clo
 
 ## Mount a Clonezilla archive in Windows
 
-First, install [this version](https://github.com/dokan-dev/dokany/releases/tag/v2.1.0.1000) of the Dokan Driver. This is required to create a Virtual Drive.
+First, install [this version](https://github.com/dokan-dev/dokany/releases/tag/v2.3.1.1000) of the Dokan Driver. This is required to create a Virtual Drive.
 
 Now run the following command:
 
 `clonezilla-util.exe mount --input <clonezilla folder> --mount L:\`
 
 A virtual drive is created, containing all the files in the Clonezilla archive. (`--mount` also accepts an existing, empty folder on an NTFS volume, such as `--mount C:\mnt\backup`. Leave it out to have a free drive letter chosen for you.)
+
+NTFS alternate data streams are served as streams, as Windows serves them: `dir /r` lists them, and `file.txt:streamname` opens one. Inside a OneDrive (or other Cloud Files) sync folder, Windows lists none of the sync platform's own `${3D0CE612-…}` streams but still opens them by name, so the mount does the same, and `list` and `extract` leave them out.
+
+On a Linux file system, a `:` is just part of a name: `list` shows such a file, and the mount opens it by its name. `extract` skips it, since Windows can't create a file with that name (it would be a stream of another file).
+
+Files that Windows compressed with `compact /exe` or CompactOS (WOF compression) are served decompressed. A file whose content isn't in the image at all is left out, and the log says how many were. That covers online-only cloud files (such as OneDrive's Files On-Demand) that were never downloaded, and WIMBoot files backed by an external `.wim`. `list` and `extract` leave them out too.
+
+An NTFS partition imaged before Windows had finished with it (after a crash or a forced power-off, for example) can hold files whose last writes aren't in the image. clonezilla-util checks for them the first time it lists such a partition. They are served with zeros where their data is missing, the console says how many there are, and the log file lists them.
 
 <div style="float:left;margin:100px 50px 50px 0" markdown="1">
 <kbd>
@@ -35,7 +43,7 @@ A virtual drive is created, containing all the files in the Clonezilla archive. 
 
 ## Mount a Clonezilla archive as partition image files
 
-First, install [this version](https://github.com/dokan-dev/dokany/releases/tag/v2.1.0.1000) of the Dokan Driver. This is required to create a Virtual Drive.
+First, install [this version](https://github.com/dokan-dev/dokany/releases/tag/v2.3.1.1000) of the Dokan Driver. This is required to create a Virtual Drive.
 
 Now run the following command:
 
@@ -131,6 +139,11 @@ it, so it never pushes the machine into paging.
 - `--memory-reserve <MB>` — physical RAM to always leave free (default: the larger of 1 GB or 8% of RAM).
   Raise it to be gentler on other programs; lower it to give the cache more room. Env: `CLONEZILLA_MEMORY_RESERVE_MB`.
 - `--cache-max <MB>` — optional hard cap on the total cache regardless of free memory. Env: `CLONEZILLA_CACHE_MAX_MB`.
+
+# Logs
+
+Each run writes a log to the `logs` folder beside clonezilla-util.exe, or to `%LOCALAPPDATA%\clonezilla-util\logs` if
+that folder can't be written to (for example, under Program Files).
 
 # Building from source
 

@@ -362,6 +362,8 @@ MigrationBackup/
 FodyWeavers.xsd
 /clonezilla-util/Properties/launchSettings.json
 /CODE_REVIEW_PLAN.md
+# names the private drive images it was written about
+/DRIVE_IMAGES_PLAN.md
 
 # output of scripts/run-suite.sh
 test-results/

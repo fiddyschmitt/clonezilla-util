@@ -22,7 +22,7 @@ namespace clonezilla_util_tests.Cache
                 var first = RunExe(["list", "--input", input, "--cache-folder", cache]).AssertSucceeded("list");
                 Assert.IsTrue(first.Records().Contains(expected), $"the first listing lacks {expected}");
 
-                var fileList = SingleFile(cache, "sda1.Files.json");
+                var fileList = SingleFile(cache, "sda1.Files_v2.json");
                 Truncate(fileList);
 
                 var second = RunExe(["list", "--input", input, "--cache-folder", cache]).AssertSucceeded("list after truncating the file list");
@@ -49,7 +49,7 @@ namespace clonezilla_util_tests.Cache
 
                 var index = SingleFile(cache, "sdb1.bzip2_index_v2.json");
                 Truncate(index);
-                File.Delete(SingleFile(cache, "sdb1.Files.json"));
+                File.Delete(SingleFile(cache, "sdb1.Files_v2.json"));
 
                 var second = RunExe(["list", "--input", input, "-p", "sdb1", "--cache-folder", cache]).AssertSucceeded("list after truncating the bzip2 index");
                 Assert.IsTrue(second.Stderr.Contains("rebuilding it"), $"no warning about the damaged bzip2 index. End of the log:{Environment.NewLine}{second.LogTail()}");

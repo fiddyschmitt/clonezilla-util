@@ -24,7 +24,7 @@ namespace clonezilla_util.VFS
             PathInArchive = "";
         }
 
-        public SevenZipBackedFileEntry(ArchiveEntry archiveEntry, Folder? parent, IExtractor extractor) : base(Path.GetFileName(archiveEntry.Path), parent)
+        public SevenZipBackedFileEntry(ArchiveEntry archiveEntry, Folder? parent, IExtractor extractor) : base(ArchivePath.GetFileName(archiveEntry.Path), parent)
         {
             Extractor = extractor;
 
@@ -34,6 +34,7 @@ namespace clonezilla_util.VFS
             Length = archiveEntry.Size;
 
             PathInArchive = archiveEntry.Path;
+            MissingData = archiveEntry.MissingData;
         }
 
 
@@ -41,11 +42,14 @@ namespace clonezilla_util.VFS
         public IExtractor? Extractor { get; set; }
         public string PathInArchive { get; set; }
 
+        //Part of its data isn't in the image (ArchiveEntry.MissingData), so those parts read as zeros
+        public bool MissingData { get; set; }
+
         public override Stream GetStream()
         {
             if (Extractor == null) throw new Exception($"{nameof(SevenZipBackedFileEntry)}: Extractor not initialized.");
 
-            var stream = Extractor.Extract(PathInArchive);
+            var stream = Extractor.Extract(PathInArchive, MissingData);
             return stream;
         }
 

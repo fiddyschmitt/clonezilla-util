@@ -22,6 +22,8 @@ $sources = @(
   "$v\CPP\Windows\DLL.cpp","$v\CPP\Windows\FileDir.cpp","$v\CPP\Windows\FileFind.cpp","$v\CPP\Windows\FileIO.cpp","$v\CPP\Windows\FileName.cpp","$v\CPP\Windows\PropVariant.cpp","$v\CPP\Windows\PropVariantConv.cpp","$v\CPP\Windows\System.cpp","$v\CPP\Windows\TimeUtils.cpp","$v\CPP\Windows\ErrorMsg.cpp","$v\CPP\Windows\FileLink.cpp","$v\CPP\Windows\Synchronization.cpp","$v\CPP\Windows\Registry.cpp",
   "$v\CPP\7zip\Common\CreateCoder.cpp","$v\CPP\7zip\Common\CWrappers.cpp","$v\CPP\7zip\Common\FileStreams.cpp","$v\CPP\7zip\Common\InBuffer.cpp","$v\CPP\7zip\Common\OutBuffer.cpp","$v\CPP\7zip\Common\ProgressUtils.cpp","$v\CPP\7zip\Common\PropId.cpp","$v\CPP\7zip\Common\StreamObjects.cpp","$v\CPP\7zip\Common\StreamUtils.cpp","$v\CPP\7zip\Common\FilterCoder.cpp","$v\CPP\7zip\Common\LimitedStreams.cpp","$v\CPP\7zip\Common\MethodId.cpp","$v\CPP\7zip\Common\MethodProps.cpp","$v\CPP\7zip\Common\OffsetStream.cpp","$v\CPP\7zip\Common\UniqBlocks.cpp","$v\CPP\7zip\Common\InOutTempBuffer.cpp","$v\CPP\7zip\Common\MultiOutStream.cpp","$v\CPP\7zip\Common\FilePathAutoRename.cpp",
   "$v\CPP\7zip\Compress\CopyCoder.cpp",
+  # the decoders for WOF-compressed NTFS files (shim.cpp's CWofInStream); 7z.dll doesn't export them as codecs
+  "$v\CPP\7zip\Compress\XpressDecoder.cpp","$v\CPP\7zip\Compress\LzxDecoder.cpp",
   "$v\CPP\7zip\Archive\Common\ItemNameUtils.cpp",
   "$v\CPP\7zip\UI\Common\OpenArchive.cpp","$v\CPP\7zip\UI\Common\LoadCodecs.cpp","$v\CPP\7zip\UI\Common\ArchiveOpenCallback.cpp","$v\CPP\7zip\UI\Common\ArchiveExtractCallback.cpp","$v\CPP\7zip\UI\Common\SetProperties.cpp","$v\CPP\7zip\UI\Common\DefaultName.cpp","$v\CPP\7zip\UI\Common\ExtractingFilePath.cpp","$v\CPP\7zip\UI\Common\PropIDUtils.cpp","$v\CPP\7zip\UI\Common\SortUtils.cpp"
 )

@@ -71,66 +71,105 @@ namespace libCommon.Streams.Seekable
             throw new NotImplementedException();
         }
 
+        //Set when the decoder failed partway through a read or a seek (out of memory, say). It may have advanced by
+        //any number of bytes, so `position` no longer says where it is, and reading on would serve the wrong bytes
+        //with no error. CachingStream tries such a read again, so the next read or seek first puts a decoder back
+        //at `position`: a new one, or for a seekable stream an absolute seek.
+        bool decoderSuspect;
+
         public override int Read(byte[] buffer, int offset, int count)
         {
-            var bytesActuallyRead = underlyingStream.Read(buffer, offset, count);
-            position += bytesActuallyRead;
-            return bytesActuallyRead;
+            try
+            {
+                if (decoderSuspect) Resync();
+                var bytesActuallyRead = underlyingStream.Read(buffer, offset, count);
+                position += bytesActuallyRead;
+                return bytesActuallyRead;
+            }
+            catch
+            {
+                decoderSuspect = true;
+                throw;
+            }
         }
 
         public override long Seek(long offset, SeekOrigin origin)
         {
-            if (underlyingStream.CanSeek)
+            try
             {
-                var seeked = underlyingStream.Seek(offset, origin);
-                position = underlyingStream.Position;
-                return seeked;
-            }
-
-            var oldPosition = position;
-
-            switch (origin)
-            {
-                case SeekOrigin.Begin:
-                    position = offset;
-                    break;
-
-                case SeekOrigin.Current:
-                    position += offset;
-                    break;
-
-                case SeekOrigin.End:
-                    position = Length + offset;
-                    break;
-            }
-
-            if (position < oldPosition)
-            {
-                //The original stream can't go backwards. So we need to start over. The decoder being replaced is
-                //disposed, not just dropped: it holds decoder state (native, for zstd) and buffers (gh review F41).
-                //That is safe because decoders read a NonClosingStream view of the shared compressed stream, so
-                //disposing one leaves the input open for its replacement.
-                Log.Debug($"Restarting stream. Need to seek from beginning to position {position.BytesToString()}");
-                var abandoned = underlyingStream;
-                underlyingStream = StreamFactory.Invoke();
-                try { abandoned.Dispose(); } catch { }
-                underlyingStream.CopyTo(Null, position, Buffers.ARBITRARY_SMALL_SIZE_BUFFER);
-            }
-            else
-            {
-                var toSeek = position - oldPosition;
-
-                if (toSeek > 0)
+                if (underlyingStream.CanSeek)
                 {
-                    Log.Debug($"Was asked to seek from position {oldPosition:N0} to {position:N0}. To get there, need to read {toSeek.BytesToString()}");
-
-                    var seeked = underlyingStream.CopyTo(Null, toSeek, Buffers.ARBITRARY_SMALL_SIZE_BUFFER);
-
-                    position = oldPosition + seeked;
+                    if (decoderSuspect) Resync();
+                    var seeked = underlyingStream.Seek(offset, origin);
+                    position = underlyingStream.Position;
+                    return seeked;
                 }
-            }
 
-            return Position;
+                var oldPosition = position;
+
+                switch (origin)
+                {
+                    case SeekOrigin.Begin:
+                        position = offset;
+                        break;
+
+                    case SeekOrigin.Current:
+                        position += offset;
+                        break;
+
+                    case SeekOrigin.End:
+                        position = Length + offset;
+                        break;
+                }
+
+                if (decoderSuspect || position < oldPosition)
+                {
+                    //The original stream can't go backwards. So we need to start over.
+                    Restart();
+                }
+                else
+                {
+                    var toSeek = position - oldPosition;
+
+                    if (toSeek > 0)
+                    {
+                        Log.Debug($"Was asked to seek from position {oldPosition:N0} to {position:N0}. To get there, need to read {toSeek.BytesToString()}");
+
+                        var seeked = underlyingStream.CopyTo(Null, toSeek, Buffers.ARBITRARY_SMALL_SIZE_BUFFER);
+
+                        position = oldPosition + seeked;
+                    }
+                }
+
+                return Position;
+            }
+            catch
+            {
+                decoderSuspect = true;
+                throw;
+            }
+        }
+
+        //Puts the decoder back at `position` after a failure.
+        void Resync()
+        {
+            if (underlyingStream.CanSeek) underlyingStream.Seek(position, SeekOrigin.Begin);
+            else Restart();
+            decoderSuspect = false;
+        }
+
+        //A new decoder, read on to `position`. The decoder being replaced is disposed, not just dropped: it holds decoder
+        //state (native, for zstd) and buffers (gh review F41). That is safe because decoders read a NonClosingStream view
+        //of the shared compressed stream, so disposing one leaves the input open for its replacement. Until the new
+        //decoder has reached `position` the stream stays suspect, so a failure here is restarted again next time.
+        void Restart()
+        {
+            Log.Debug($"Restarting stream. Need to seek from beginning to position {position.BytesToString()}");
+            var abandoned = underlyingStream;
+            underlyingStream = StreamFactory.Invoke();
+            try { abandoned.Dispose(); } catch { }
+            underlyingStream.CopyTo(Null, position, Buffers.ARBITRARY_SMALL_SIZE_BUFFER);
+            decoderSuspect = false;
         }
 
         public override void SetLength(long value)

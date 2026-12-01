@@ -90,6 +90,44 @@ namespace clonezilla_util_tests.Mount.AsImageFiles
                 TimeSpan.FromMinutes(50));
         }
 
+        //--vhdx-all (a hidden diagnostic) serves an unencrypted partition as a .vhdx too, so Windows can attach it and read
+        //its files with its own drivers. The disk starts 4 MiB into the VHDX and the partition 1 MiB into the disk, so the
+        //.img's bytes start at 5 MiB.
+        [TestMethod]
+        public void VhdxAll_ServesAnUnencryptedPartitionAsVhdx()
+        {
+            TestUtility.WhileMounted(
+                Main.ExeUnderTest,
+                """mount-as-image-files --input "E:\clonezilla-util-test resources\clonezilla images\2022-07-17-16-img_pb-devops1_gz" -p sda1 -m L:\ --vhdx-all""",
+                @"L:\",
+                mount =>
+                {
+                    WaitForFile(@"L:\sda1.vhdx");
+                    Assert.IsTrue(File.GetAttributes(@"L:\sda1.vhdx").HasFlag(FileAttributes.ReadOnly), "served read-only");
+
+                    const int length = 4 * 1024 * 1024;
+                    using (var vhdx = File.OpenRead(@"L:\sda1.vhdx"))
+                    using (var img = File.OpenRead(@"L:\sda1.img"))
+                    {
+                        var signature = new byte[8];
+                        vhdx.ReadExactly(signature);
+                        Assert.AreEqual("vhdxfile", System.Text.Encoding.ASCII.GetString(signature), "the VHDX signature");
+
+                        var fromVhdx = new byte[length];
+                        var fromImg = new byte[length];
+                        vhdx.Position = 5 * 1024 * 1024;
+                        vhdx.ReadExactly(fromVhdx);
+                        img.ReadExactly(fromImg);
+                        CollectionAssert.AreEqual(fromImg, fromVhdx, "the partition's first 4 MiB in the VHDX");
+                    }
+
+                    mount.WaitForOutput("Running. Press Enter to exit.", TimeSpan.FromSeconds(60));
+                    Assert.IsTrue(mount.Output.Any(line => line.Contains("To read sda1 with Windows' own drivers")),
+                        $"the attach note. Output:{Environment.NewLine}{string.Join(Environment.NewLine, mount.Output)}");
+                    Assert.IsFalse(mount.Output.Any(line => line.Contains("encrypted with BitLocker")), "called BitLocker");
+                });
+        }
+
         //the files appear once the exe reports "Mounting complete" - give Dokan a moment to expose them
         static void WaitForFile(string path)
         {

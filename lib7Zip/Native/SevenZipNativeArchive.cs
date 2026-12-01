@@ -11,6 +11,11 @@ namespace lib7Zip.Native
         public uint Index;
         public string Path = "";
         public bool IsDir;
+        public bool IsAltStream;   //an alternate data stream (NTFS "file:stream"); Path is the host's path + ':' + its name
+        public WofState Wof;   //WOF compression of an NTFS file (compact /exe, CompactOS)
+        public WofAlgorithm WofAlgorithm;   //valid only if Wof == WofState.Decompressed
+        public bool NotLocal;   //an online-only cloud file (OneDrive Files On-Demand etc.): its content isn't in this file system
+        public long? INode;     //for NTFS, the file's MFT record number, an alternate stream's too; null when not reported
         public long Size;
         public long? Offset;   //byte offset within the stream (set for partitions in a drive image)
         public DateTime? Modified;
@@ -30,11 +35,9 @@ namespace lib7Zip.Native
         readonly bool ownsStream;
         readonly ArchiveHandle handle;
 
-        // These delegates are handed to native code as function pointers and must stay alive
-        // for as long as the native archive handle exists.
-        readonly ReadFn readFn;
-        readonly SeekFn seekFn;
-        readonly byte[] readScratch = new byte[1 << 20];
+        // Their delegates are handed to native code as function pointers and must stay alive for as long as the native
+        // archive handle exists.
+        readonly HostStreamCallbacks callbacks;
 
         /// <param name="recursive">true to open nested archives/filesystems "inside" (browse a partition's
         /// files); false to open only the outer container (e.g. enumerate a drive image's partition table).</param>
@@ -43,10 +46,9 @@ namespace lib7Zip.Native
             if (!seekableStream.CanSeek) throw new ArgumentException("Stream must be seekable", nameof(seekableStream));
             stream = seekableStream;
             this.ownsStream = ownsStream;
-            readFn = Read;
-            seekFn = Seek;
+            callbacks = new HostStreamCallbacks(seekableStream, 1 << 20);
 
-            var cb = new InStreamCallbacks { Read = readFn, Seek = seekFn };
+            var cb = callbacks.Callbacks;
             int hr = SevenZip_Open(in cb, IntPtr.Zero, sevenZipDllPath, (byte)(recursive ? 1 : 0), out handle);
             const int S_FALSE = 1;
             if (hr == S_FALSE)
@@ -59,33 +61,6 @@ namespace lib7Zip.Native
                 handle.Dispose();
                 throw new IOException($"lib7zNative SevenZip_Open failed: 0x{hr:X8}");
             }
-        }
-
-        int Read(IntPtr ctx, IntPtr buf, uint size, out uint processed)
-        {
-            processed = 0;
-            try
-            {
-                if (size == 0) return 0;
-                int toRead = (int)Math.Min(size, (uint)readScratch.Length);
-                int n = stream.Read(readScratch, 0, toRead);
-                if (n > 0) Marshal.Copy(readScratch, 0, buf, n);
-                processed = (uint)n;
-                return 0;
-            }
-            catch (Exception ex) { Serilog.Log.Error(ex, $"lib7zNative Read callback threw (size={size})"); return unchecked((int)0x80004005); } // E_FAIL
-        }
-
-        int Seek(IntPtr ctx, long offset, uint origin, out ulong newPosition)
-        {
-            newPosition = 0;
-            try
-            {
-                var so = origin == 0 ? SeekOrigin.Begin : origin == 1 ? SeekOrigin.Current : SeekOrigin.End;
-                newPosition = (ulong)stream.Seek(offset, so);
-                return 0;
-            }
-            catch (Exception ex) { Serilog.Log.Error(ex, $"lib7zNative Seek callback threw (offset={offset}, origin={origin})"); return unchecked((int)0x80004005); }
         }
 
         public IReadOnlyList<NativeArchiveEntry> GetEntries()
@@ -110,6 +85,11 @@ namespace lib7Zip.Native
                     Index = i,
                     Path = new string(pathBuf, 0, (int)pathChars),
                     IsDir = info.IsDir != 0,
+                    IsAltStream = info.IsAltStream != 0,
+                    Wof = (WofState)info.Wof,
+                    WofAlgorithm = (WofAlgorithm)info.WofAlgorithm,
+                    NotLocal = info.NotLocal != 0,
+                    INode = info.HasINode != 0 ? (long)info.INode : null,
                     Size = (long)info.Size,
                     Offset = info.HasOffset != 0 ? info.Offset : null,
                     Modified = FileTimeOrNull(info.ModifiedFileTime),

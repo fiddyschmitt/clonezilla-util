@@ -1,5 +1,6 @@
 ﻿using DokanNet;
 using libCommon;
+using libDokan.VFS.Files;
 using libDokan.VFS.Folders;
 using System;
 using System.Collections.Generic;
@@ -36,6 +37,47 @@ namespace libDokan.VFS
         {
             Name = name;
             Parent = parent;
+        }
+
+        //--- NTFS alternate data streams ---------------------------------------------------------------------------
+        //Served the way Windows serves them: a stream is not a child of any folder (folder listings never show it), it is
+        //listed by FindStreams (dir /r, Get-Item -Stream *) and opened as "name:stream" (RootFolder.GetEntryFromPath).
+
+        //This file's or folder's streams. Copy-on-write, so FindStreams can read it while a stream is being added; null
+        //(no allocation) for the great majority of entries, which have none.
+        FileEntry[]? alternateStreams;
+
+        public IReadOnlyList<FileEntry> AlternateStreams => Volatile.Read(ref alternateStreams) ?? [];
+
+        /// <summary>The file or folder this entry is an alternate data stream of (its Name is then the stream's name);
+        /// null for ordinary files and folders.</summary>
+        public FileSystemEntry? StreamHost { get; private set; }
+
+        /// <summary>A stream FindStreams leaves out, though it still opens by name, as Windows serves the Cloud Files
+        /// platform's own streams inside a sync root.</summary>
+        public bool Unlisted { get; init; }
+
+        //serialises writers of alternateStreams (adding a stream is rare: once per stream, while the tree is built)
+        static readonly object AlternateStreamsWriteLock = new();
+
+        public void AddAlternateStream(FileEntry stream)
+        {
+            if (stream.Parent != null) throw new ArgumentException($"The stream '{stream.Name}' is already in a folder.", nameof(stream));
+            stream.StreamHost = this;
+            lock (AlternateStreamsWriteLock)
+            {
+                Volatile.Write(ref alternateStreams, [.. AlternateStreams, stream]);
+            }
+        }
+
+        //Stream names are case-insensitive on NTFS. Few entries have more than one or two, so a scan is fine.
+        public FileEntry? GetAlternateStream(string streamName)
+        {
+            foreach (var stream in AlternateStreams)
+            {
+                if (stream.Name.Equals(streamName, StringComparison.OrdinalIgnoreCase)) return stream;
+            }
+            return null;
         }
 
         public DateTime Modified;
@@ -91,6 +133,12 @@ namespace libDokan.VFS
             if (Hidden) result.Attributes |= FileAttributes.Hidden;
             if (System) result.Attributes |= FileAttributes.System;
             if (ReadOnly) result.Attributes |= FileAttributes.ReadOnly;
+
+            //A file with no other attributes is FILE_ATTRIBUTE_NORMAL, as NTFS and FAT report it. NTFS reports a stream,
+            //a folder's too, with its host's attributes less DIRECTORY, so a stream is NORMAL here as well. With
+            //attributes of 0, Python 3.12+ counted no file on the mount as a file: os.path.isfile and pathlib's
+            //is_file() need them non-zero.
+            if (result.Attributes == 0) result.Attributes = FileAttributes.Normal;
 
             result.FileName = Name;
             result.CreationTime = Created;

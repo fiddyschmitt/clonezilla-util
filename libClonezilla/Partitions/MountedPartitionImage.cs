@@ -51,12 +51,12 @@ namespace libClonezilla.Partitions
 
             if (desiredContent == DesiredContent.ImageFiles)
             {
-                VhdxFileEntry = CreateVhdxFileEntry(partition, imagesFolder);
+                (VhdxFileEntry, VhdxIsForBitLocker) = CreateVhdxFileEntry(partition, imagesFolder);
             }
 
             if (desiredContent == DesiredContent.Files)
             {
-                var tree = GetTree();
+                var tree = GetTree(partitionFolder);
                 partitionFolder.AddChildren(tree);
             }
         }
@@ -71,51 +71,68 @@ namespace libClonezilla.Partitions
 
         public FileEntry ImageFileEntry { get; }
 
-        /// <summary>For a BitLocker partition served by mount-as-image-files: the partition as a .vhdx disk. Null otherwise.</summary>
+        /// <summary>For a BitLocker partition served by mount-as-image-files (or any partition, with
+        /// <see cref="VhdxForEveryPartition"/>): the partition as a .vhdx disk. Null otherwise.</summary>
         public FileEntry? VhdxFileEntry { get; }
+
+        /// <summary>Whether <see cref="VhdxFileEntry"/> is served because the partition is encrypted with BitLocker.</summary>
+        public bool VhdxIsForBitLocker { get; }
+
+        /// <summary>
+        /// A diagnostic (mount-as-image-files --vhdx-all): serve every partition as a .vhdx too, so Windows can attach it
+        /// and read its files with its own drivers, to compare with what the mount serves. Set before partitions mount.
+        /// </summary>
+        public static bool VhdxForEveryPartition { get; set; }
 
         //7-Zip can't open a BitLocker volume, but Windows can once the partition is a disk it can attach: the .img's bytes
         //on a GPT disk (see GptPartitionDisk), in a VHDX. Windows then shows the volume locked and offers to unlock it.
         //Read-only, like everything served. Telling BitLocker apart reads the partition's first sector; by now the
         //partition's index is built, so that costs one cached span. (FixedVhd can wrap the same disk as a .vhd, up to
         //2040 GiB; only the .vhdx is served.)
-        static FileEntry? CreateVhdxFileEntry(Partition partition, Folder folder)
+        static (FileEntry? Entry, bool BitLocker) CreateVhdxFileEntry(Partition partition, Folder folder)
         {
             var name = $"[{partition.Container.ContainerName}] [{partition.PartitionName}]";
 
             //the readers' view is positional whatever the source, so these reads go through the same gate as the .img's
-            if (partition.ImageForReaders is not IPositionalReader image) return null;
+            if (partition.ImageForReaders is not IPositionalReader image) return (null, false);
 
+            bool bitLocker;
             try
             {
-                if (!BitLockerVolume.IsVolume(image)) return null;
+                bitLocker = BitLockerVolume.IsVolume(image);
             }
             catch (Exception ex)
             {
                 Log.Warning($"{name} Could not read the partition's first sector to tell whether it is encrypted with BitLocker ({ex.Message}); serving it as an image only.");
-                return null;
+                return (null, false);
             }
+            if (!bitLocker && !VhdxForEveryPartition) return (null, false);
 
             var identity = $"{partition.Container.ContainerName}\\{partition.PartitionName}";
             var disk = new GptPartitionDisk(image, identity, partition.PartitionName);
             if (!FixedVhdx.Fits(disk.Length))
             {
-                Log.Warning($"{name} The partition is encrypted with BitLocker, but at {image.Length.BytesToString()} it is larger than a VHDX can hold (64 TiB), so it is served as an image only.");
-                return null;
+                var what = bitLocker ? "The partition is encrypted with BitLocker, but at" : "At";
+                Log.Warning($"{name} {what} {image.Length.BytesToString()} the partition is larger than a VHDX can hold (64 TiB), so it is served as an image only.");
+                return (null, false);
             }
 
             var vhdxFilename = $"{partition.PartitionName}.vhdx";
-            Log.Information($"{name} The partition is encrypted with BitLocker, which 7-Zip can't open. Serving it as {vhdxFilename} too, for Windows to attach and unlock.");
-            return new StreamBackedFileEntry(vhdxFilename, folder, new PositionalCursorStream(FixedVhdx.Create(disk, identity)))
+            Log.Information(bitLocker
+                ? $"{name} The partition is encrypted with BitLocker, which 7-Zip can't open. Serving it as {vhdxFilename} too, for Windows to attach and unlock."
+                : $"{name} Serving it as {vhdxFilename} too (--vhdx-all), for Windows to attach and read with its own drivers.");
+            var entry = new StreamBackedFileEntry(vhdxFilename, folder, new PositionalCursorStream(FixedVhdx.Create(disk, identity)))
             {
                 Created = DateTime.Now,
                 Accessed = DateTime.Now,
                 Modified = DateTime.Now,
                 ReadOnly = true
             };
+            return (entry, bitLocker);
         }
 
-        public List<FileSystemEntry> GetTree()
+        //partitionFolder: the folder serving the partition's root, which holds any streams of the root folder itself
+        public List<FileSystemEntry> GetTree(Folder partitionFolder)
         {
             var container = Partition.Container;
             var partitionName = Partition.PartitionName;
@@ -139,7 +156,7 @@ namespace libClonezilla.Partitions
 
                 if (extractor is IFileListProvider fileListProvider)
                 {
-                    filesInArchive = Partition.GetFilesInPartition(fileListProvider).ToList();
+                    filesInArchive = UnavailableEntries.Exclude(Partition.GetFilesInPartition(fileListProvider).ToList(), $"[{container.ContainerName}] [{partitionName}]");
 
                     //S4: no Stream.Synchronized wrapper here. Every consumer of these streams already
                     //serialises: DokanVFS.ReadFile locks the per-handle stream's ReadLock (each handle
@@ -178,18 +195,28 @@ namespace libClonezilla.Partitions
                 return [];
             }
 
-            Log.Information($"[{container.ContainerName}] [{partitionName}] Contains {filesInArchive.Count:N0} files.");
+            var streamCount = filesInArchive.Count(entry => entry.IsAltStream);
+            var streamsNote = streamCount > 0 ? $", and {streamCount:N0} alternate data stream(s)" : "";
+            var wofCounts = filesInArchive
+                                .Where(entry => entry.Wof != null)
+                                .GroupBy(entry => entry.Wof!.Value)
+                                .OrderBy(group => group.Key)
+                                .Select(group => $"{group.Count():N0} {group.Key}")
+                                .ToList();
+            var wofNote = wofCounts.Count > 0 ? $" (WOF-compressed, served decompressed: {string.Join(", ", wofCounts)})" : "";
+            Log.Information($"[{container.ContainerName}] [{partitionName}] Contains {filesInArchive.Count - streamCount:N0} files{wofNote}{streamsNote}.");
 
             Log.Information($"[{container.ContainerName}] [{partitionName}] Creating file system tree.");
-            var tree = CreateTree(container.ContainerName, partitionName, filesInArchive, extractor);
+            var tree = CreateTree(container.ContainerName, partitionName, filesInArchive, extractor, partitionFolder);
 
             return tree;
         }
 
-        protected static List<FileSystemEntry> CreateTree(string containerName, string partitionName, List<ArchiveEntry> allEntries, IExtractor extractor)
+        protected static List<FileSystemEntry> CreateTree(string containerName, string partitionName, List<ArchiveEntry> allEntries, IExtractor extractor, Folder partitionRoot)
         {
             Log.Debug($"[{containerName}] [{partitionName}] Building folder dictionary.");
             var entries = allEntries
+                                .Where(archiveEntry => !archiveEntry.IsAltStream)   //streams hang off their host (AttachAlternateStreams), not a folder
                                 .Select(archiveEntry =>
                                 {
                                     FileSystemEntry newEntry;
@@ -205,7 +232,7 @@ namespace libClonezilla.Partitions
                                             virtualFolderPath = virtualFolderPath[..^2];
                                         }
 
-                                        var name = Path.GetFileName(virtualFolderPath);
+                                        var name = ArchivePath.GetFileName(virtualFolderPath);
                                         newEntry = new Folder(name, null)
                                         {
                                             Created = archiveEntry.Created,
@@ -213,17 +240,16 @@ namespace libClonezilla.Partitions
                                             Accessed = archiveEntry.Accessed,
                                         };
 
-                                        containingFolder = Path.GetDirectoryName(virtualFolderPath) ?? throw new Exception($"Could not get parent directory for: {virtualFolderPath}");
+                                        containingFolder = ArchivePath.GetDirectoryName(virtualFolderPath);
                                         pathInArchive = virtualFolderPath;
                                     }
                                     else
                                     {
                                         var virtualFilePath = archiveEntry.Path;
 
-                                        var name = Path.GetFileName(virtualFilePath);
                                         newEntry = new SevenZipBackedFileEntry(archiveEntry, null, extractor);
 
-                                        containingFolder = Path.GetDirectoryName(virtualFilePath) ?? throw new Exception($"Could not get parent directory for: {virtualFilePath}");
+                                        containingFolder = ArchivePath.GetDirectoryName(virtualFilePath);
                                         pathInArchive = virtualFilePath;
                                     }
 
@@ -262,10 +288,10 @@ namespace libClonezilla.Partitions
             {
                 if (folderLookup.TryGetValue(folderPath, out var existing)) return existing;
 
-                var folder = new Folder(Path.GetFileName(folderPath), null);
+                var folder = new Folder(ArchivePath.GetFileName(folderPath), null);
                 folderLookup[folderPath] = folder;
                 synthesisedFolders.Add(folder);
-                folder.Parent = GetOrCreateFolder(Path.GetDirectoryName(folderPath) ?? "");
+                folder.Parent = GetOrCreateFolder(ArchivePath.GetDirectoryName(folderPath));
                 return folder;
             }
 
@@ -283,6 +309,14 @@ namespace libClonezilla.Partitions
                 Log.Information($"[{containerName}] [{partitionName}] {synthesisedFolders.Count:N0} folder(s) were missing from the listing; created them so their contents keep their paths.");
             }
 
+            //Attached while the tree is still unreachable from the mount (the caller adds it to the partition folder next),
+            //except a stream of the root folder itself, which goes on the live partition folder (copy-on-write, so that's safe).
+            var entriesByPath = entries.ToDictionary(entry => entry.PathInArchive, entry => entry.NewEntry, StringComparer.Ordinal);
+            AttachAlternateStreams(containerName, partitionName, allEntries, extractor, hostPath =>
+                hostPath.Length == 0 ? partitionRoot
+                : entriesByPath.TryGetValue(hostPath, out var host) ? host
+                : folderLookup.GetValueOrDefault(hostPath));
+
             var tree = entries
                             .Select(entry => entry.NewEntry)
                             .Cast<FileSystemEntry>()
@@ -291,6 +325,34 @@ namespace libClonezilla.Partitions
                             .ToList();
 
             return tree;
+        }
+
+        //Each alternate data stream (NTFS "file:stream") is served as a stream of its file or folder, the way Windows serves
+        //one: absent from folder listings, listed by FindStreams (dir /r), opened as "file:stream". It used to be listed as
+        //a file named "file:stream", which no program could open (Dokan rejects ':' unless streams are on) and which made
+        //.NET folder enumeration throw.
+        static void AttachAlternateStreams(string containerName, string partitionName, List<ArchiveEntry> allEntries, IExtractor extractor, Func<string, FileSystemEntry?> findHost)
+        {
+            var orphaned = 0;
+            foreach (var archiveEntry in allEntries)
+            {
+                if (!archiveEntry.IsAltStream) continue;
+
+                var (hostPath, streamName) = ArchiveEntry.SplitAltStreamPath(archiveEntry.Path);
+                var host = findHost(hostPath);
+                if (host == null)
+                {
+                    orphaned++;
+                    continue;
+                }
+
+                host.AddAlternateStream(new SevenZipBackedFileEntry(archiveEntry, null, extractor) { Name = streamName, Unlisted = archiveEntry.Unlisted });
+            }
+
+            if (orphaned > 0)
+            {
+                Log.Information($"[{containerName}] [{partitionName}] {orphaned:N0} alternate data stream(s) belong to a file or folder the listing doesn't include; they are left out.");
+            }
         }
     }
 }

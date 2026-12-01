@@ -68,8 +68,8 @@ namespace clonezilla_util_tests
                 //serves until killed) - the bounded wait below turns that into a failure instead of a hang
                 RedirectStandardInput = true,
             };
-            //The exe writes its log to "logs\" under its working directory, so tests that pick one must pick a
-            //throwaway folder - never the test assets.
+            //Relative paths in the arguments resolve against this. (The exe's log goes to "logs\" beside the exe, not
+            //under its working directory, which it used to.)
             if (workingDirectory != null) psi.WorkingDirectory = workingDirectory;
             return psi;
         }

@@ -31,8 +31,30 @@ separable follow-up if ever wanted - the current engine is the right foundation 
 ## Re-snapshotting a newer 7-Zip release
 
 1. Re-clone the desired tag into `vendor/7zip` (shallow is fine); delete the nested `.git`.
-2. Rebuild - `CMakeLists.txt` lists exactly which 7-Zip `.cpp` files are compiled. If 7-Zip moved /
+2. Rebuild - `build.ps1` lists exactly which 7-Zip `.cpp` files are compiled. If 7-Zip moved /
    renamed files or added dependencies, adjust the source list until it links.
+   - Besides the UI/Common layer, the shim compiles 7-Zip's XPRESS and LZX decoders
+     (`Compress/XpressDecoder.cpp`, `Compress/LzxDecoder.cpp`) to read WOF-compressed NTFS files, since 7z.dll
+     doesn't export them as codecs. Check that `shim.cpp`'s `CWofInStream` still matches their entry points
+     (`NCompress::NXpress::Decode_WithExceedWrite`, and `NCompress::NLzx::CDecoder` in WIM mode), as 7-Zip's WIM
+     handler (`Archive/Wim/WimIn.cpp`, `CUnpacker::UnpackChunk`) uses them.
+   - `shim.cpp` reads a WOF file's reparse point from the MFT itself when 7-Zip's NTFS handler loses it (see
+     `ReadReparseFromMft`). If a newer `NtfsHandler.cpp` keeps a file's reparse point when it merges in the file's
+     extension records (`CMftRec::MoveAttrsFrom`), that fallback simply stops being needed.
+   - `shim.cpp` tells online-only cloud files apart by FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, which it reads from the
+     file's `$STANDARD_INFORMATION` in the MFT (see `IsContentNotLocal`), because `NtfsHandler.cpp`'s `kpidAttrib`
+     masks it off (`attrib &= 0xFFFF`). It relies on `kpidAttrib` still reporting FILE_ATTRIBUTE_REPARSE_POINT, and on
+     the handler's format name being "NTFS".
+   - When the NTFS handler's `GetStream` refuses a stream with `S_FALSE`, `shim.cpp` assembles it from the MFT the way
+     NTFS does, from the file's base record and the extension records its `$ATTRIBUTE_LIST` names (see
+     `OpenStreamFromMft`). The handler instead merges every in-use record naming the file as its base (the loop before
+     `ParseDataNames` in `CHandler::Open`), which fails on a volume imaged before Windows replayed its journal. The
+     fallback relies on `kpidINode` being the file's MFT record number, for its alternate streams too; on `kpidName`
+     being an alternate stream's name; and on `kpidClusterSize`. If a newer handler follows the `$ATTRIBUTE_LIST`, the
+     fallback simply stops being needed.
+   - `SevenZip_GetItem` reports each item's `kpidINode` (`SevenZipItemInfo.inode`). For an NTFS volume that wasn't
+     cleanly shut down, `NtfsMissingData` (libClonezilla) finds the files whose data isn't all in the image from the MFT,
+     and matches them to items by that number, so it relies on it being the MFT record number here too.
 3. Update the Version/date above.
 4. Re-run `clonezilla-util_tests` (ground-truth MD5s) before shipping.
 
@@ -46,5 +68,5 @@ keep its source available, and keep `7z.dll` as an unmodified LGPL dynamic depen
 
 ## Note
 
-Only the files referenced by `CMakeLists.txt` are compiled; the rest of the clone is unused and may be
+Only the files referenced by `build.ps1` are compiled; the rest of the clone is unused and may be
 pruned. Keeping the full tree makes re-snapshotting trivial.

@@ -16,6 +16,7 @@ using libDokan.VFS.Folders;
 using libDokan.VFS.Files;
 using libClonezilla.PartitionContainers;
 using libClonezilla.Extractors;
+using libPartclone;
 
 namespace libClonezilla.Partitions
 {
@@ -76,29 +77,24 @@ namespace libClonezilla.Partitions
         /// by <paramref name="fileListProvider"/> and saved to the cache once fully enumerated.</summary>
         public IEnumerable<ArchiveEntry> GetFilesInPartition(IFileListProvider fileListProvider)
         {
-            IEnumerable<ArchiveEntry>? archiveFiles = PartitionCache?.GetFileList();
+            //a micro-optimisation to stop Windows from requesting this file and causing a lot of unecessary IO
+            static bool IsDesktopIni(ArchiveEntry archiveEntry) => ArchivePath.GetFileName(archiveEntry.Path).Equals("desktop.ini", StringComparison.OrdinalIgnoreCase);
 
-            bool saveToCache = false;
-            if (archiveFiles == null)
+            var cached = PartitionCache?.GetFileList();
+            if (cached != null) return cached.Where(archiveEntry => !IsDesktopIni(archiveEntry));
+
+            var fullListOfFiles = fileListProvider.GetFileList().Where(archiveEntry => !IsDesktopIni(archiveEntry)).ToList();
+
+            //Files whose data the image doesn't all hold are marked now, while the list holds 7-Zip's record numbers, and
+            //the marks are cached with the list (an NTFS volume that wasn't cleanly shut down before it was imaged)
+            if (fileListProvider is IExtractor extractor)
             {
-                archiveFiles = fileListProvider.GetFileList();
-                saveToCache = true;
+                var contentMap = (FullPartitionImage as PartcloneStream)?.PartcloneImageInfo?.ContentMap;
+                NtfsMissingData.Mark(fullListOfFiles, extractor, CreateReaderFactory(), contentMap, $"[{Container.ContainerName}] [{PartitionName}]");
             }
 
-            var fullListOfFiles = new List<ArchiveEntry>();
-
-            foreach (var archiveEntry in archiveFiles)
-            {
-                if (Path.GetFileName(archiveEntry.Path).Equals("desktop.ini", StringComparison.OrdinalIgnoreCase)) continue; //a micro-optimisation to stop Windows from requesting this file and causing a lot of unecessary IO
-
-                fullListOfFiles.Add(archiveEntry);
-                yield return archiveEntry;
-            }
-
-            if (saveToCache)
-            {
-                PartitionCache?.SetFileList(fullListOfFiles);
-            }
+            PartitionCache?.SetFileList(fullListOfFiles);
+            return fullListOfFiles;
         }
 
         public void ExtractToFile(string outputFilename, bool makeSparse)

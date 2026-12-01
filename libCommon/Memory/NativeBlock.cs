@@ -46,11 +46,22 @@ namespace libCommon.Memory
             if (Volatile.Read(ref governor.FailAllocations) > 0 && Interlocked.Decrement(ref governor.FailAllocations) >= 0)
                 throw new OutOfMemoryException("Injected allocation failure (test)");
 
-            // NativeMemory.Alloc throws OutOfMemoryException on failure (it never returns null).
-            void* p = NativeMemory.Alloc((nuint)length);
+            //The wrapper first: this runs when memory is short, and a wrapper that failed to allocate after the native
+            //block would leak the block's pages. A wrapper left without a pointer has nothing to free.
+            var block = new NativeBlock(0, length, governor);
+            try
+            {
+                // NativeMemory.Alloc throws OutOfMemoryException on failure (it never returns null).
+                block.ptr = (nint)NativeMemory.Alloc((nuint)length);
+            }
+            catch
+            {
+                GC.SuppressFinalize(block);
+                throw;
+            }
             Interlocked.Increment(ref LiveBlocks);
             Interlocked.Add(ref LiveBytes, length);
-            return new NativeBlock((nint)p, length, governor);
+            return block;
         }
 
         /// <summary>Copy <paramref name="count"/> bytes from a managed array into this block at offset 0.</summary>

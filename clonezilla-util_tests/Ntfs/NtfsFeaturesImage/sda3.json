@@ -1,0 +1,8 @@
+[
+  {"path": "", "type": "dir", "attributes": "0x16", "mftRecord": 5, "links": 1},
+  {"path": "unclean", "type": "dir", "attributes": "0x10", "mftRecord": 38, "links": 1},
+  {"path": "unclean\\lznt1.txt", "type": "file", "attributes": "0x820", "mftRecord": 41, "links": 1, "size": 300000, "sha256": "1cb6ae638bc0b3b70d5c0dfc34a10e71f53f048f759668caf7b6b52f1edbd0cc"},
+  {"path": "unclean\\text.txt", "type": "file", "attributes": "0x20", "mftRecord": 39, "links": 1, "size": 100000, "sha256": "febad942f87ca0bfab86bb2f5646e32197e105c8feeabce747e71e722deb4f76"},
+  {"path": "unclean\\with-stream.txt", "type": "file", "attributes": "0x20", "mftRecord": 42, "links": 1, "size": 5000, "sha256": "a8f1564d2882ea9ba670e1ad6556a423438741f83d266d9de8a4828afcd76366", "streams": [{"name": "s", "size": 3000, "sha256": "de9ccbba2e1243403d61b7bf0a59cb08733c39d6d5a50dc242890060558e78a7"}]},
+  {"path": "unclean\\wof-xpress8k.txt", "type": "file", "attributes": "0x20", "mftRecord": 40, "links": 1, "size": 300000, "wof": "XPRESS8K", "sha256": "ad392c85087bb16b11ccef27994d8ab76485500022731349ae73bfe658ed3ec3"}
+]
