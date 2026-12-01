@@ -15,7 +15,7 @@ Releases can be found over in the [releases](https://github.com/fiddyschmitt/clo
 
 ## Mount a Clonezilla archive in Windows
 
-First, install [this version](https://github.com/dokan-dev/dokany/releases/tag/v2.1.0.1000) of the Dokan Driver. This is required to create a Virtual Drive.
+First, install [this version](https://github.com/dokan-dev/dokany/releases/tag/v2.3.1.1000) of the Dokan Driver. This is required to create a Virtual Drive.
 
 Now run the following command:
 
@@ -43,7 +43,7 @@ An NTFS partition imaged before Windows had finished with it (after a crash or a
 
 ## Mount a Clonezilla archive as partition image files
 
-First, install [this version](https://github.com/dokan-dev/dokany/releases/tag/v2.1.0.1000) of the Dokan Driver. This is required to create a Virtual Drive.
+First, install [this version](https://github.com/dokan-dev/dokany/releases/tag/v2.3.1.1000) of the Dokan Driver. This is required to create a Virtual Drive.
 
 Now run the following command:
 
