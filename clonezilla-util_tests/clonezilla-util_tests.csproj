@@ -34,6 +34,8 @@
     <ProjectReference Include="..\libCommon\libCommon.csproj" />
     <ProjectReference Include="..\libPartclone\libPartclone.csproj" />
     <ProjectReference Include="..\libDokan\libDokan.csproj" />
+    <ProjectReference Include="..\libSmbMount\libSmbMount.csproj" />
+    <ProjectReference Include="..\libVFS\libVFS.csproj" />
     <ProjectReference Include="..\lib7Zip\lib7Zip.csproj" />
     <ProjectReference Include="..\libClonezilla\libClonezilla.csproj" />
   </ItemGroup>

@@ -7,18 +7,15 @@ using static clonezilla_util_tests.Mount.TestUtility;
 
 namespace clonezilla_util_tests.Mount.AsFiles
 {
-    [TestClass]
-    [DoNotParallelize]
-    public class SmallPartitionImages
+    public abstract class SmallPartitionImages(MountProvider provider) : MountTests(provider)
     {
         [TestMethod]
         public void Bzip2()
         {
             ConfirmFilesExist(
-                Main.ExeUnderTest,
-                """mount --input "E:\clonezilla-util-test resources\drive images\ddrescue backups (even includes deleted)\2021-12-28_pb-devops1_sda1.img.bz2" -m L:\""",
+                """mount --input "E:\clonezilla-util-test resources\drive images\ddrescue backups (even includes deleted)\2021-12-28_pb-devops1_sda1.img.bz2" """,
                 [
-                                new FileDetails(@"L:\Recovery\WindowsRE\ReAgent.xml", "464bd66c6443e55b791f16cb6bc28c2e"),
+                                new FileDetails(@"Recovery\WindowsRE\ReAgent.xml", "464bd66c6443e55b791f16cb6bc28c2e"),
                 ]);
         }
 
@@ -26,10 +23,9 @@ namespace clonezilla_util_tests.Mount.AsFiles
         public void gz()
         {
             ConfirmFilesExist(
-                Main.ExeUnderTest,
-                """mount --input "E:\clonezilla-util-test resources\drive images\ddrescue backups (even includes deleted)\2021-12-28_pb-devops1_sda1.img.gz" -m L:\""",
+                """mount --input "E:\clonezilla-util-test resources\drive images\ddrescue backups (even includes deleted)\2021-12-28_pb-devops1_sda1.img.gz" """,
                 [
-                                new FileDetails(@"L:\Recovery\WindowsRE\ReAgent.xml", "464bd66c6443e55b791f16cb6bc28c2e")
+                                new FileDetails(@"Recovery\WindowsRE\ReAgent.xml", "464bd66c6443e55b791f16cb6bc28c2e")
                 ]);
 
         }
@@ -38,10 +34,9 @@ namespace clonezilla_util_tests.Mount.AsFiles
         public void Raw()
         {
             ConfirmFilesExist(
-                Main.ExeUnderTest,
-                """mount --input "E:\clonezilla-util-test resources\drive images\ddrescue backups (even includes deleted)\2021-12-28_pb-devops1_sda1.img" -m L:\""",
+                """mount --input "E:\clonezilla-util-test resources\drive images\ddrescue backups (even includes deleted)\2021-12-28_pb-devops1_sda1.img" """,
                 [
-                                new FileDetails(@"L:\Recovery\WindowsRE\ReAgent.xml", "464bd66c6443e55b791f16cb6bc28c2e")
+                                new FileDetails(@"Recovery\WindowsRE\ReAgent.xml", "464bd66c6443e55b791f16cb6bc28c2e")
                 ]);
         }
 
@@ -49,10 +44,9 @@ namespace clonezilla_util_tests.Mount.AsFiles
         public void xz()
         {
             ConfirmFilesExist(
-                Main.ExeUnderTest,
-                """mount --input "E:\clonezilla-util-test resources\drive images\ddrescue backups (even includes deleted)\2021-12-28_pb-devops1_sda1.img.xz" -m L:\""",
+                """mount --input "E:\clonezilla-util-test resources\drive images\ddrescue backups (even includes deleted)\2021-12-28_pb-devops1_sda1.img.xz" """,
                 [
-                    new FileDetails(@"L:\Recovery\WindowsRE\ReAgent.xml", "464bd66c6443e55b791f16cb6bc28c2e")
+                    new FileDetails(@"Recovery\WindowsRE\ReAgent.xml", "464bd66c6443e55b791f16cb6bc28c2e")
                 ]);
         }
 
@@ -60,11 +54,13 @@ namespace clonezilla_util_tests.Mount.AsFiles
         public void zst()
         {
             ConfirmFilesExist(
-                Main.ExeUnderTest,
-                """mount --input "E:\clonezilla-util-test resources\drive images\ddrescue backups (even includes deleted)\2021-12-28_pb-devops1_sda1.img.zst" -m L:\""",
+                """mount --input "E:\clonezilla-util-test resources\drive images\ddrescue backups (even includes deleted)\2021-12-28_pb-devops1_sda1.img.zst" """,
                 [
-                    new FileDetails(@"L:\Recovery\WindowsRE\ReAgent.xml", "464bd66c6443e55b791f16cb6bc28c2e")
+                    new FileDetails(@"Recovery\WindowsRE\ReAgent.xml", "464bd66c6443e55b791f16cb6bc28c2e")
                 ]);
         }
     }
+
+    [TestClass, DoNotParallelize] public class SmallPartitionImages_Dokan() : SmallPartitionImages(MountProvider.Dokan);
+    [TestClass, DoNotParallelize] public class SmallPartitionImages_Smb() : SmallPartitionImages(MountProvider.Smb);
 }

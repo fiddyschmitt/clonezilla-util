@@ -27,8 +27,8 @@ namespace clonezilla_util_tests.Ntfs
     {
         public const string Image = @"E:\clonezilla-util-test resources\clonezilla images\2026-11-28-09-img_ntfs_features_zst";
         static readonly string ImageName = Path.GetFileName(Image);
-        static readonly string[] NtfsVolumes = ["sda2", "sda3"];
-        const int TimeoutMs = 60 * 60 * 1000;
+        internal static readonly string[] NtfsVolumes = ["sda2", "sda3"];
+        internal const int TimeoutMs = 60 * 60 * 1000;
 
         public sealed record StreamInfo(string Name, long Size, string? Sha256);
 
@@ -48,16 +48,16 @@ namespace clonezilla_util_tests.Ntfs
         const string EmptySha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
         //the manifest's names for WOF's algorithms (WofIsExternalFile's numbering), and lib7Zip's for the same
-        static readonly string[] WofOrder = ["XPRESS4K", "LZX", "XPRESS8K", "XPRESS16K"];
-        static readonly string[] WofNames = ["Xpress4K", "Lzx", "Xpress8K", "Xpress16K"];
+        internal static readonly string[] WofOrder = ["XPRESS4K", "LZX", "XPRESS8K", "XPRESS16K"];
+        internal static readonly string[] WofNames = ["Xpress4K", "Lzx", "Xpress8K", "Xpress16K"];
 
         static string DataFile(string name) => Path.Combine(AppContext.BaseDirectory, "Ntfs", "NtfsFeaturesImage", name);
 
-        static List<Item> Expected(string volume) =>
+        internal static List<Item> Expected(string volume) =>
             JsonSerializer.Deserialize<List<Item>>(File.ReadAllText(DataFile($"{volume}.json")), new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
 
         //sda4 (ext4): sha256sum's output, "<hash>  ./<path>"
-        static List<(string Path, string Sha256)> ExpectedExt4() =>
+        internal static List<(string Path, string Sha256)> ExpectedExt4() =>
             File.ReadAllLines(DataFile("sda4.sha256"))
                 .Where(line => line.Length > 66)
                 .Select(line => (Path: line[66..].StartsWith("./") ? line[68..].Replace('/', '\\') : line[66..].Replace('/', '\\'), Sha256: line[..64]))
@@ -103,74 +103,6 @@ namespace clonezilla_util_tests.Ntfs
             {
                 Assert.IsTrue(listed.Contains($@"{ImageName}\sda4\{path}"), $"sda4: {path} isn't listed");
             }
-        }
-
-        //Each file reads back as Windows read it, at its size; each stream is listed (dir /r) and reads back the same; online-
-        //only placeholders aren't there; WOF's own stream stays hidden. ext4 names with ':' open by their literal names.
-        [TestMethod, Timeout(TimeoutMs)]
-        public void Mount_ReadsWhatWindowsReads()
-        {
-            Mount.TestUtility.WhileMounted(
-                Main.ExeUnderTest,
-                $"""mount --input "{Image}" -m L:\ """,
-                @"L:\",
-                mount =>
-                {
-                    foreach (var volume in NtfsVolumes)
-                    {
-                        var root = $@"L:\{volume}";
-                        foreach (var item in Expected(volume))
-                        {
-                            var path = item.Path.Length == 0 ? root : Path.Combine(root, item.Path);
-                            if (item.Hidden)
-                            {
-                                Assert.IsFalse(File.Exists(path) || Directory.Exists(path), $"{path}: an online-only placeholder is served");
-                                continue;
-                            }
-
-                            if (item.IsFolder)
-                            {
-                                Assert.IsTrue(Directory.Exists(path), $"{path}: folder missing");
-                            }
-                            else
-                            {
-                                Assert.AreEqual(item.Size, new FileInfo(path).Length, $"{path}: size");
-                                Assert.AreEqual(item.ExpectedSha256, Sha256(path), $"{path}: content");
-                            }
-
-                            var streams = FindStreams(path);
-                            var expectedNames = (item.Streams ?? []).Select(stream => $":{stream.Name}:$DATA").ToList();
-                            if (!item.IsFolder) expectedNames.Add("::$DATA");
-                            CollectionAssert.AreEquivalent(expectedNames, streams.Keys.ToList(), $"{path}: the streams dir /r lists");
-                            foreach (var stream in item.Streams ?? [])
-                            {
-                                Assert.AreEqual(stream.Size, streams[$":{stream.Name}:$DATA"], $"{path}:{stream.Name}: listed size");
-                                Assert.AreEqual(stream.Sha256, Sha256($"{path}:{stream.Name}"), $"{path}:{stream.Name}: content");
-                            }
-                        }
-                    }
-
-                    foreach (var (path, sha256) in ExpectedExt4())
-                    {
-                        Assert.AreEqual(sha256, Sha256($@"L:\sda4\{path}"), $"sda4: {path}");
-                    }
-
-                    //Windows lists none of the Cloud Files platform's streams inside a sync root (checked above: the
-                    //manifest has none), but a program can still open one by name
-                    Assert.IsTrue(File.ReadAllBytes($@"L:\sda2\cloud:{CloudFilesStreams.SyncRootIdentity}").Length > 0,
-                        "the sync root's identity stream doesn't open by name");
-
-                    //every name of a WOF file, counted by algorithm in the order of lib7Zip's WofAlgorithm
-                    var log = string.Join("\n", mount.Output);
-                    foreach (var volume in NtfsVolumes)
-                    {
-                        var counts = Expected(volume).Where(item => item.Wof != null)
-                                         .GroupBy(item => Array.IndexOf(WofOrder, item.Wof))
-                                         .OrderBy(group => group.Key)
-                                         .Select(group => $"{group.Count():N0} {WofNames[group.Key]}");
-                        StringAssert.Contains(log, $"(WOF-compressed, served decompressed: {string.Join(", ", counts)})", $"{volume}: WOF counts");
-                    }
-                });
         }
 
         //Each file is written as Windows read it, its streams written back into it (a folder's into the folder); online-only
@@ -251,7 +183,7 @@ namespace clonezilla_util_tests.Ntfs
             }
         }
 
-        static string Sha256(string path)
+        internal static string Sha256(string path)
         {
             using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20);
             return Convert.ToHexStringLower(SHA256.HashData(stream));
@@ -259,7 +191,7 @@ namespace clonezilla_util_tests.Ntfs
 
         //FindFirstStreamW's listing (dir /r): stream name ("::$DATA", ":name:$DATA") -> size. A folder with no streams has
         //none.
-        static Dictionary<string, long> FindStreams(string path)
+        internal static Dictionary<string, long> FindStreams(string path)
         {
             var result = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
             var find = FindFirstStreamW(path, 0, out var data, 0);

@@ -8,8 +8,8 @@ using Newtonsoft.Json;
 using libCommon.Streams;
 using System.Collections.ObjectModel;
 using lib7Zip;
-using libDokan.VFS.Files;
-using libDokan.VFS.Folders;
+using libVFS.Files;
+using libVFS.Folders;
 using Serilog;
 
 namespace libClonezilla.Cache

@@ -1,8 +1,8 @@
 ﻿using lib7Zip;
 using libClonezilla.Partitions;
 using libCommon.Streams;
-using libDokan.VFS.Files;
-using libDokan.VFS.Folders;
+using libVFS.Files;
+using libVFS.Folders;
 using System;
 using System.Collections.Generic;
 using System.Text;

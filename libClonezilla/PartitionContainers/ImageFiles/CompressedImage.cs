@@ -1,8 +1,8 @@
 ﻿using lib7Zip;
 using libClonezilla.Decompressors;
 using libCommon;
-using libDokan.VFS.Files;
-using libDokan.VFS.Folders;
+using libVFS.Files;
+using libVFS.Folders;
 using libPartclone;
 using Serilog;
 using System;

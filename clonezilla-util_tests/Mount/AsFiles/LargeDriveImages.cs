@@ -7,19 +7,16 @@ using static clonezilla_util_tests.Mount.TestUtility;
 
 namespace clonezilla_util_tests.Mount.AsFiles
 {
-    [TestClass]
-    [DoNotParallelize]
-    public class LargeDriveImages
+    public abstract class LargeDriveImages(MountProvider provider) : MountTests(provider)
     {
         [TestMethod]
         public void bzip2()
         {
             ConfirmFilesExist(
-                Main.ExeUnderTest,
-                """mount --input "E:\clonezilla-util-test resources\drive images\ddrescue backups (even includes deleted)\2021-12-28_pb-devops1_sda.img.bz2" -m L:\""",
+                """mount --input "E:\clonezilla-util-test resources\drive images\ddrescue backups (even includes deleted)\2021-12-28_pb-devops1_sda.img.bz2" """,
                 [
-                    new FileDetails(@"L:\partition0\Recovery\WindowsRE\ReAgent.xml", "464bd66c6443e55b791f16cb6bc28c2e"),
-                    new FileDetails(@"L:\partition1\Windows\INF\cpu.inf", "b724a9d3590bab87235fe1de985e748c"),
+                    new FileDetails(@"partition0\Recovery\WindowsRE\ReAgent.xml", "464bd66c6443e55b791f16cb6bc28c2e"),
+                    new FileDetails(@"partition1\Windows\INF\cpu.inf", "b724a9d3590bab87235fe1de985e748c"),
                 ]);
         }
 
@@ -27,11 +24,10 @@ namespace clonezilla_util_tests.Mount.AsFiles
         public void gz()
         {
             ConfirmFilesExist(
-                Main.ExeUnderTest,
-                """mount --input "E:\clonezilla-util-test resources\drive images\ddrescue backups (even includes deleted)\2021-12-28_pb-devops1_sda.img.gz" -m L:\""",
+                """mount --input "E:\clonezilla-util-test resources\drive images\ddrescue backups (even includes deleted)\2021-12-28_pb-devops1_sda.img.gz" """,
                 [
-                    new FileDetails(@"L:\partition0\Recovery\WindowsRE\ReAgent.xml", "464bd66c6443e55b791f16cb6bc28c2e"),
-                    new FileDetails(@"L:\partition1\Windows\INF\cpu.inf", "b724a9d3590bab87235fe1de985e748c"),
+                    new FileDetails(@"partition0\Recovery\WindowsRE\ReAgent.xml", "464bd66c6443e55b791f16cb6bc28c2e"),
+                    new FileDetails(@"partition1\Windows\INF\cpu.inf", "b724a9d3590bab87235fe1de985e748c"),
                 ]);
         }
 
@@ -39,11 +35,10 @@ namespace clonezilla_util_tests.Mount.AsFiles
         public void Raw()
         {
             ConfirmFilesExist(
-                Main.ExeUnderTest,
-                """mount --input "E:\clonezilla-util-test resources\drive images\ddrescue backups (even includes deleted)\2021-12-28_pb-devops1_sda.img" -m L:\""",
+                """mount --input "E:\clonezilla-util-test resources\drive images\ddrescue backups (even includes deleted)\2021-12-28_pb-devops1_sda.img" """,
                 [
-                    new FileDetails(@"L:\partition0\Recovery\WindowsRE\ReAgent.xml", "464bd66c6443e55b791f16cb6bc28c2e"),
-                    new FileDetails(@"L:\partition1\Windows\INF\cpu.inf", "b724a9d3590bab87235fe1de985e748c"),
+                    new FileDetails(@"partition0\Recovery\WindowsRE\ReAgent.xml", "464bd66c6443e55b791f16cb6bc28c2e"),
+                    new FileDetails(@"partition1\Windows\INF\cpu.inf", "b724a9d3590bab87235fe1de985e748c"),
                 ]);
         }
 
@@ -51,11 +46,10 @@ namespace clonezilla_util_tests.Mount.AsFiles
         public void xz()
         {
             ConfirmFilesExist(
-                Main.ExeUnderTest,
-                """mount --input "E:\clonezilla-util-test resources\drive images\ddrescue backups (even includes deleted)\2021-12-28_pb-devops1_sda.img.xz" -m L:\""",
+                """mount --input "E:\clonezilla-util-test resources\drive images\ddrescue backups (even includes deleted)\2021-12-28_pb-devops1_sda.img.xz" """,
                 [
-                    new FileDetails(@"L:\partition0\Recovery\WindowsRE\ReAgent.xml", "464bd66c6443e55b791f16cb6bc28c2e"),
-                    new FileDetails(@"L:\partition1\Windows\INF\cpu.inf", "b724a9d3590bab87235fe1de985e748c"),
+                    new FileDetails(@"partition0\Recovery\WindowsRE\ReAgent.xml", "464bd66c6443e55b791f16cb6bc28c2e"),
+                    new FileDetails(@"partition1\Windows\INF\cpu.inf", "b724a9d3590bab87235fe1de985e748c"),
                 ]);
         }
 
@@ -63,12 +57,14 @@ namespace clonezilla_util_tests.Mount.AsFiles
         public void zst()
         {
             ConfirmFilesExist(
-                Main.ExeUnderTest,
-                """mount --input "E:\clonezilla-util-test resources\drive images\ddrescue backups (even includes deleted)\2021-12-28_pb-devops1_sda.img.zst" -m L:\""",
+                """mount --input "E:\clonezilla-util-test resources\drive images\ddrescue backups (even includes deleted)\2021-12-28_pb-devops1_sda.img.zst" """,
                 [
-                    new FileDetails(@"L:\partition0\Recovery\WindowsRE\ReAgent.xml", "464bd66c6443e55b791f16cb6bc28c2e"),
-                    new FileDetails(@"L:\partition1\Windows\INF\cpu.inf", "b724a9d3590bab87235fe1de985e748c"),
+                    new FileDetails(@"partition0\Recovery\WindowsRE\ReAgent.xml", "464bd66c6443e55b791f16cb6bc28c2e"),
+                    new FileDetails(@"partition1\Windows\INF\cpu.inf", "b724a9d3590bab87235fe1de985e748c"),
                 ]);
         }
     }
+
+    [TestClass, DoNotParallelize] public class LargeDriveImages_Dokan() : LargeDriveImages(MountProvider.Dokan);
+    [TestClass, DoNotParallelize] public class LargeDriveImages_Smb() : LargeDriveImages(MountProvider.Smb);
 }

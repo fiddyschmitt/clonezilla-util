@@ -15,7 +15,7 @@ namespace libClonezilla
     public enum FatalReason
     {
         InvalidArguments,
-        DokanNotInstalled,
+        MountProviderUnavailable,   //the mount provider cannot serve on this machine (the Dokan driver is not installed)
         MountFailed,
     }
 }

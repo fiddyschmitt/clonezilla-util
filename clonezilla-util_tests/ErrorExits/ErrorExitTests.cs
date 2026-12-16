@@ -8,13 +8,13 @@ namespace clonezilla_util_tests.ErrorExits
     [DoNotParallelize]
     public class ErrorExitTests : ExeTestBase
     {
-        const string SmallDrive = @"E:\clonezilla-util-test resources\clonezilla images\2022-06-27-20-img_small_drive-uncompressed";
+        internal const string SmallDrive = @"E:\clonezilla-util-test resources\clonezilla images\2022-06-27-20-img_small_drive-uncompressed";
 
         //each of these fails (or finishes) in seconds; the bounded wait turns a hang into a clear failure
-        static readonly TimeSpan Quick = TimeSpan.FromMinutes(3);
-        const int TimeoutMs = 5 * 60_000;
+        internal static readonly TimeSpan Quick = TimeSpan.FromMinutes(3);
+        internal const int TimeoutMs = 5 * 60_000;
 
-        static void AssertNoStackTrace(ExeResult result) =>
+        internal static void AssertNoStackTrace(ExeResult result) =>
             Assert.IsFalse(result.Stderr.Contains("   at "), $"a user error printed a stack trace:{Environment.NewLine}{result.LogTail()}");
 
         [TestMethod, Timeout(TimeoutMs)]
@@ -96,38 +96,6 @@ namespace clonezilla_util_tests.ErrorExits
                 Assert.IsFalse(Directory.Exists(output), "a failed extract-partition-image created its output folder");
             }
             finally { TryDeleteFolder(work); }
-        }
-
-        //--mount is validated before anything loads: a folder mount point must exist and be empty (gh review F51)
-        [TestMethod, Timeout(TimeoutMs)]
-        public void MountPointFolderMissingOrNotEmpty_ExitsOne()
-        {
-            var work = NewTempFolder();
-            try
-            {
-                var missing = Path.Combine(work, "missing");
-                var missingResult = RunExe(["mount", "--input", SmallDrive, "-m", missing, "--no-explorer"], maxWait: Quick).AssertExitCode(1, "mount at a missing folder");
-                Assert.IsTrue(missingResult.Stderr.Contains("does not exist"), $"unexpected message:{Environment.NewLine}{missingResult.LogTail()}");
-
-                var notEmpty = Path.Combine(work, "not-empty");
-                Directory.CreateDirectory(notEmpty);
-                File.WriteAllText(Path.Combine(notEmpty, "occupant.txt"), "x");
-                var notEmptyResult = RunExe(["mount", "--input", SmallDrive, "-m", notEmpty, "--no-explorer"], maxWait: Quick).AssertExitCode(1, "mount at a non-empty folder");
-                Assert.IsTrue(notEmptyResult.Stderr.Contains("is not empty"), $"unexpected message:{Environment.NewLine}{notEmptyResult.LogTail()}");
-            }
-            finally { TryDeleteFolder(work); }
-        }
-
-        //A drive letter that a live volume already answers at is refused, never displaced; a letter the user chose is not
-        //swapped for another. The system drive always answers, so this never mounts anything.
-        [TestMethod, Timeout(TimeoutMs)]
-        public void MountPointTaken_ExitsFive()
-        {
-            var systemDrive = Path.GetPathRoot(Environment.SystemDirectory)!;
-            var result = RunExe(["mount", "--input", SmallDrive, "-m", systemDrive, "--no-explorer"], maxWait: Quick).AssertExitCode(5, $"mount at {systemDrive}");
-
-            Assert.IsTrue(result.Stderr.Contains("already answers at this mount point"), $"unexpected message:{Environment.NewLine}{result.LogTail()}");
-            AssertNoStackTrace(result);
         }
     }
 }

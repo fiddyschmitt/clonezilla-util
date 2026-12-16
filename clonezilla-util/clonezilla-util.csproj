@@ -40,6 +40,8 @@
     <ProjectReference Include="..\libCommon\libCommon.csproj" />
     <ProjectReference Include="..\libDokan\libDokan.csproj" />
     <ProjectReference Include="..\libPartclone\libPartclone.csproj" />
+    <ProjectReference Include="..\libSmbMount\libSmbMount.csproj" />
+    <ProjectReference Include="..\libVFS\libVFS.csproj" />
   </ItemGroup>
 
 </Project>

@@ -24,9 +24,7 @@ namespace clonezilla_util_tests.Mount.AsFiles
     ///   but can never be in the golden lists: ':' is illegal in Windows filenames, so 7-Zip
     ///   could not extract them when the reference was built. The extras sweep skips them.
     /// </summary>
-    [TestClass]
-    [DoNotParallelize]
-    public class GoldenReferenceQuartet
+    public abstract class GoldenReferenceQuartet(MountProvider provider)
     {
         const string GoldenFolder = @"E:\clonezilla-util-test resources\golden reference";
         const string ImagesFolder = @"E:\clonezilla-util-test resources\clonezilla images";
@@ -54,9 +52,9 @@ namespace clonezilla_util_tests.Mount.AsFiles
         [TestMethod]
         public void zst() => VerifyImage($@"{ImagesFolder}\2022-07-16-22-img_pb-devops1_zst");
 
-        static void VerifyImage(string imagePath)
+        void VerifyImage(string imagePath)
         {
-            var psi = new ProcessStartInfo(Main.ExeUnderTest, $"""mount --input "{imagePath}" -m L:\ --no-explorer""")
+            var psi = new ProcessStartInfo(Main.ExeUnderTest, $"""mount --input "{imagePath}"{provider.MountArguments()} --no-explorer""")
             {
                 UseShellExecute = false,
                 CreateNoWindow = true,
@@ -68,18 +66,26 @@ namespace clonezilla_util_tests.Mount.AsFiles
                 RedirectStandardInput = true
             };
             var mountingComplete = new ManualResetEventSlim(false);
+            string? mountedAt = null;   //where the exe says the mount is: its "Mounting complete" line names it
+            void OnLine(string? line)
+            {
+                if (MountProviders.MountedAt(line) is not { } at) return;
+                Volatile.Write(ref mountedAt, at);
+                mountingComplete.Set();
+            }
             var process = Process.Start(psi);
             if (process != null)
             {
-                process.OutputDataReceived += (_, e) => { if (e.Data?.Contains("Mounting complete") == true) mountingComplete.Set(); };
-                process.ErrorDataReceived += (_, e) => { if (e.Data?.Contains("Mounting complete") == true) mountingComplete.Set(); };
+                process.OutputDataReceived += (_, e) => OnLine(e.Data);
+                process.ErrorDataReceived += (_, e) => OnLine(e.Data);
                 process.BeginOutputReadLine();
                 process.BeginErrorReadLine();
             }
 
             try
             {
-                WaitForMount(process, mountingComplete, TimeSpan.FromHours(6));
+                //a drive letter's root (Dokan) or the share's network path (SMB), ending in a backslash
+                var mountRoot = WaitForMount(process, mountingComplete, () => Volatile.Read(ref mountedAt), TimeSpan.FromHours(6));
 
                 var failures = new ConcurrentBag<Failure>();
                 long verified = 0;
@@ -88,7 +94,7 @@ namespace clonezilla_util_tests.Mount.AsFiles
                 foreach (var partition in Partitions)
                 {
                     var golden = LoadGoldenList($@"{GoldenFolder}\golden-{partition}.md5");
-                    var root = $@"L:\{partition}";
+                    var root = mountRoot + partition;
 
                     //the product deliberately filters desktop.ini out of the mount; those golden
                     //entries must be absent (their content is verified for the other codecs by the
@@ -124,18 +130,31 @@ namespace clonezilla_util_tests.Mount.AsFiles
                     var goldenPaths = new HashSet<string>(
                         golden.Select(e => e.RelativePath),
                         StringComparer.OrdinalIgnoreCase);
-                    foreach (var mounted in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
+                    try
                     {
-                        var relative = mounted.Substring(root.Length + 1);
-
-                        //NTFS alternate-data-stream items (e.g. [SYSTEM]\$Secure:$SDS) can never be
-                        //in the golden lists - ':' is illegal in extracted filenames
-                        if (relative.Contains(':')) continue;
-
-                        if (!goldenPaths.Contains(relative))
+                        foreach (var mounted in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
                         {
-                            failures.Add(new Failure(FailureKind.Structural, partition, new GoldenEntry(relative, ""), "Unexpected extra file in mount"));
+                            var relative = mounted.Substring(root.Length + 1);
+
+                            //NTFS alternate-data-stream items (e.g. [SYSTEM]\$Secure:$SDS) can never be
+                            //in the golden lists - ':' is illegal in extracted filenames
+                            if (relative.Contains(':')) continue;
+
+                            if (!goldenPaths.Contains(relative))
+                            {
+                                failures.Add(new Failure(FailureKind.Structural, partition, new GoldenEntry(relative, ""), "Unexpected extra file in mount"));
+                            }
                         }
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        //A mount that cannot be listed to its end fails the run, as a finding of its own: it must not
+                        //cost the run its verdict on the files it has read. On 2026-12-05 the listing stopped in
+                        //Windows\WinSxS over SMB (LibSmb 0.3.0 held 16,384 opens for a connection, folders among
+                        //them, and this listing holds more folders than that open at once), after 40 minutes of
+                        //hashing, and its exception was all the run reported.
+                        failures.Add(new Failure(FailureKind.Structural, partition, new GoldenEntry("*", ""),
+                            $"The mount's files could not all be listed, so it was not checked for extra files: {ex.Message}"));
                     }
 
                     Console.WriteLine($"{partition}: {golden.Count:N0} golden entries verified; " +
@@ -157,7 +176,7 @@ namespace clonezilla_util_tests.Mount.AsFiles
                     Console.WriteLine($"retrying {retryable.Count:N0} read error(s)/missing file(s) sequentially on the quiet mount...");
                     foreach (var f in retryable)
                     {
-                        var again = HashAndCompare($@"L:\{f.Partition}", f.Partition, f.Entry);
+                        var again = HashAndCompare(mountRoot + f.Partition, f.Partition, f.Entry);
                         if (again == null) transient.Add(f);
                         else persistent.Add(again with { FirstSeen = f.FirstSeen, RetryDetail = again.Detail });
                     }
@@ -229,7 +248,7 @@ namespace clonezilla_util_tests.Mount.AsFiles
         const string MountCompleteSignal = "Mounting complete";
 
         //Grace between the "Mounting complete" log line and every partition directory becoming
-        //enumerable through Dokan. Volume arrival is near-instant; this is generous slack, not a wait.
+        //enumerable through the mount. Volume arrival is near-instant; this is generous slack, not a wait.
         static readonly TimeSpan MountExposureGrace = TimeSpan.FromSeconds(60);
 
         //Two phases so an incomplete mount FAILS FAST instead of eating the whole ceiling:
@@ -241,7 +260,8 @@ namespace clonezilla_util_tests.Mount.AsFiles
         //The old code blind-polled Directory.Exists for the full ceiling: on 2026-08-16 a bzip2 sda2
         //index-rebuild crash dropped that partition and cost a 6-hour timeout instead of a prompt,
         //clearly-labelled failure.
-        static void WaitForMount(Process? process, ManualResetEventSlim mountingComplete, TimeSpan maxWait)
+        //Returns where the mount is, as the exe said it.
+        static string WaitForMount(Process? process, ManualResetEventSlim mountingComplete, Func<string?> mountedAt, TimeSpan maxWait)
         {
             var waited = Stopwatch.StartNew();
 
@@ -260,21 +280,22 @@ namespace clonezilla_util_tests.Mount.AsFiles
             }
 
             //phase 2 - mounting is done; every partition it will expose is exposing now
+            var root = mountedAt() ?? throw new InvalidOperationException($"'{MountCompleteSignal}' was seen without where the mount is.");
             var grace = Stopwatch.StartNew();
             while (true)
             {
-                var missing = Partitions.Where(p => !Directory.Exists($@"L:\{p}")).ToList();
+                var missing = Partitions.Where(p => !Directory.Exists(root + p)).ToList();
                 if (missing.Count == 0)
                 {
-                    return;
+                    return root;
                 }
                 if (process?.HasExited ?? true)
                 {
-                    Assert.Fail($"The exe under test exited before exposing {string.Join(", ", missing)} under L:\\.");
+                    Assert.Fail($"The exe under test exited before exposing {string.Join(", ", missing)} under {root}.");
                 }
                 if (grace.Elapsed > MountExposureGrace)
                 {
-                    Assert.Fail($"The exe reported '{MountCompleteSignal}' but did not expose {string.Join(", ", missing)} under L:\\ within {MountExposureGrace.TotalSeconds:N0}s. "
+                    Assert.Fail($"The exe reported '{MountCompleteSignal}' but did not expose {string.Join(", ", missing)} under {root} within {MountExposureGrace.TotalSeconds:N0}s. "
                               + "A partition missing after mount completion failed to open - check the exe log (bin\\...\\logs\\clonezilla-util-*.log) for an index/decode error on that partition.");
                 }
                 Thread.Sleep(1000);
@@ -346,6 +367,10 @@ namespace clonezilla_util_tests.Mount.AsFiles
             return result;
         }
     }
+
+    //run for one provider with a filter on the class name: FullyQualifiedName~GoldenReferenceQuartet_Smb
+    [TestClass, DoNotParallelize] public class GoldenReferenceQuartet_Dokan() : GoldenReferenceQuartet(MountProvider.Dokan);
+    [TestClass, DoNotParallelize] public class GoldenReferenceQuartet_Smb() : GoldenReferenceQuartet(MountProvider.Smb);
 
     static class GoldenListExtensions
     {

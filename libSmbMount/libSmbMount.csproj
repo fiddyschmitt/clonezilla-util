@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- The SMB mount provider: serves a virtual file system's tree (libVFS) as a read-only share of an SMB server in
+       this process (LibSmb), and connects this logon session to the share where Windows can connect to its port. Named
+       libSmbMount, not libSmb: LibSmb.dll is the package's own assembly. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="LibSmb" Version="0.4.0" />
+    <PackageReference Include="Serilog" Version="4.4.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\libCommon\libCommon.csproj" />
+    <ProjectReference Include="..\libVFS\libVFS.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- the bind endpoint's parsing and the choice of a server name are unit-tested directly from the test project -->
+    <InternalsVisibleTo Include="clonezilla-util_tests" />
+  </ItemGroup>
+
+</Project>

@@ -1,5 +1,4 @@
-﻿using DokanNet;
-using libDokan.VFS.Files;
+﻿using libVFS.Files;
 using System;
 using System.Collections.Generic;
 using System.IO.Enumeration;
@@ -7,7 +6,7 @@ using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
 
-namespace libDokan.VFS.Folders
+namespace libVFS.Folders
 {
     public class Folder : FileSystemEntry
     {
@@ -18,7 +17,7 @@ namespace libDokan.VFS.Folders
         readonly Dictionary<string, FileSystemEntry> childrenByName = new(StringComparer.OrdinalIgnoreCase);
         readonly object childrenLock = new();
 
-        //returns a snapshot, because Dokan callbacks can enumerate while other threads are still populating
+        //returns a snapshot, because a mount can enumerate while other threads are still populating
         public IEnumerable<FileSystemEntry> Children
         {
             get
@@ -66,15 +65,6 @@ namespace libDokan.VFS.Folders
 
         public Folder(string name, Folder? parent) : base(name, parent)
         {
-        }
-
-        protected override FileInformation ToFileInfo()
-        {
-            var result = new FileInformation();
-
-            result.Attributes |= FileAttributes.Directory;
-
-            return result;
         }
 
         public override string ToString()

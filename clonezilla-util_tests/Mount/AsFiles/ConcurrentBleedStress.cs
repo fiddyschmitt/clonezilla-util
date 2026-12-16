@@ -31,9 +31,7 @@ namespace clonezilla_util_tests.Mount.AsFiles
     /// The pre-cure build failed this recipe roughly every other run with hundreds of
     /// mismatches; the cured build ran 12/12 phases + 4 harness trials with zero.
     /// </summary>
-    [TestClass]
-    [DoNotParallelize]
-    public class ConcurrentBleedStress
+    public abstract class ConcurrentBleedStress(MountProvider provider)
     {
         const string GoldenFolder = @"E:\clonezilla-util-test resources\golden reference";
         const string ImagesFolder = @"E:\clonezilla-util-test resources\clonezilla images";
@@ -66,7 +64,7 @@ namespace clonezilla_util_tests.Mount.AsFiles
                 try { currentMount.Kill(); currentMount.WaitForExit(); } catch { }
                 currentMount.Dispose();
                 currentMount = null;
-                WaitForDriveGone(TimeSpan.FromSeconds(90));
+                WaitForLetterGone(TimeSpan.FromSeconds(90));
             }
         }
 
@@ -91,13 +89,13 @@ namespace clonezilla_util_tests.Mount.AsFiles
         [TestMethod, Timeout(90 * 60_000)]
         public void zst() => StressImage($@"{ImagesFolder}\2022-07-16-22-img_pb-devops1_zst", dense: 8000, scattered: 800);
 
-        static void StressImage(string imagePath, int dense, int scattered)
+        void StressImage(string imagePath, int dense, int scattered)
         {
             //a previous codec's killed mount releases L: asynchronously; binding to the dying
             //letter serves a vanishing tree (every read FileNotFound) - so first wait it out
-            WaitForDriveGone(TimeSpan.FromSeconds(90));
+            WaitForLetterGone(TimeSpan.FromSeconds(90));
 
-            var psi = new ProcessStartInfo(Main.ExeUnderTest, $"""mount --input "{imagePath}" -m L:\ --no-explorer""")
+            var psi = new ProcessStartInfo(Main.ExeUnderTest, $"""mount --input "{imagePath}"{provider.MountArguments()} --no-explorer""")
             {
                 UseShellExecute = false,
                 CreateNoWindow = true,
@@ -109,21 +107,28 @@ namespace clonezilla_util_tests.Mount.AsFiles
                 RedirectStandardInput = true
             };
             var mountingComplete = new ManualResetEventSlim(false);
+            string? mountedAt = null;   //where the exe says the mount is: its "Mounting complete" line names it
+            void OnLine(string? line)
+            {
+                if (MountProviders.MountedAt(line) is not { } at) return;
+                Volatile.Write(ref mountedAt, at);
+                mountingComplete.Set();
+            }
             var mount = Process.Start(psi)!;
             currentMount = mount;   //registered for [TestCleanup] - a [Timeout] abort skips finally blocks
             //drain stdout continuously (a full pipe would block the mount) and watch for the
             //product's own readiness signal - Directory.Exists alone is NOT readiness
             //"Mounting complete" is a log line, now written to stderr, so watch BOTH streams for it.
-            mount.OutputDataReceived += (_, e) => { if (e.Data?.Contains("Mounting complete") == true) mountingComplete.Set(); };
-            mount.ErrorDataReceived += (_, e) => { if (e.Data?.Contains("Mounting complete") == true) mountingComplete.Set(); };
+            mount.OutputDataReceived += (_, e) => OnLine(e.Data);
+            mount.ErrorDataReceived += (_, e) => OnLine(e.Data);
             mount.BeginOutputReadLine();
             mount.BeginErrorReadLine();
             var readers = currentReaders;   //same registration rationale
 
             {
-                WaitForMount(mount, mountingComplete, TimeSpan.FromMinutes(30));
+                WaitForMount(mount, mountingComplete, () => Volatile.Read(ref mountedAt), TimeSpan.FromMinutes(30));
 
-                var root = $@"L:\{Partition}";
+                var root = Volatile.Read(ref mountedAt) + Partition;
                 var golden = LoadGoldenList($@"{GoldenFolder}\golden-{Partition}.md5")
                     .Where(e => !Path.GetFileName(e.RelativePath).Equals("desktop.ini", StringComparison.OrdinalIgnoreCase))
                     .ToList();
@@ -212,7 +217,11 @@ namespace clonezilla_util_tests.Mount.AsFiles
             //that leak is exactly what poisoned the 2026-08-15 warm run
         }
 
-        static void WaitForDriveGone(TimeSpan maxWait) => TestUtility.WaitForMountGone($@"L:\{Partition}", maxWait);
+        //a mount at a drive letter gives the letter back a moment after it is killed; one under no letter has none to give
+        void WaitForLetterGone(TimeSpan maxWait)
+        {
+            if (provider.LetterTaken() is { } letter) TestUtility.WaitForMountGone(letter + Partition, maxWait);
+        }
 
         static void ProbeRead(string path, TimeSpan maxWait)
         {
@@ -300,7 +309,7 @@ namespace clonezilla_util_tests.Mount.AsFiles
             return p;
         }
 
-        static void WaitForMount(Process? process, ManualResetEventSlim mountingComplete, TimeSpan maxWait)
+        static void WaitForMount(Process? process, ManualResetEventSlim mountingComplete, Func<string?> mountedAt, TimeSpan maxWait)
         {
             var waited = Stopwatch.StartNew();
             while (true)
@@ -311,13 +320,13 @@ namespace clonezilla_util_tests.Mount.AsFiles
                 }
                 //readiness = the product's own "Mounting complete" line AND the tree visible.
                 //Directory.Exists alone can bind to the PREVIOUS test's dying mount.
-                if (mountingComplete.IsSet && Directory.Exists($@"L:\{Partition}"))
+                if (mountingComplete.IsSet && mountedAt() is { } root && Directory.Exists(root + Partition))
                 {
                     return;
                 }
                 if (waited.Elapsed > maxWait)
                 {
-                    Assert.Fail($@"Timed out after {waited.Elapsed} waiting for 'Mounting complete' + L:\{Partition}.");
+                    Assert.Fail($"Timed out after {waited.Elapsed} waiting for 'Mounting complete' + {mountedAt() ?? "the mount"}{Partition}.");
                 }
                 Thread.Sleep(1000);
             }
@@ -343,4 +352,7 @@ namespace clonezilla_util_tests.Mount.AsFiles
             return result;
         }
     }
+
+    [TestClass, DoNotParallelize] public class ConcurrentBleedStress_Dokan() : ConcurrentBleedStress(MountProvider.Dokan);
+    [TestClass, DoNotParallelize] public class ConcurrentBleedStress_Smb() : ConcurrentBleedStress(MountProvider.Smb);
 }

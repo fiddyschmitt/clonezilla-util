@@ -1,6 +1,6 @@
 using lib7Zip;
-using libDokan.VFS.Files;
-using libDokan.VFS.Folders;
+using libVFS.Files;
+using libVFS.Folders;
 
 namespace clonezilla_util_tests.Ntfs
 {
