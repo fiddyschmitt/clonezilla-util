@@ -914,6 +914,55 @@ copy, but it trends toward memory exhaustion and a few fragmented files are path
   18 GB it made 11 k+ misses at ~80 MB/s, where 09-27 (14.7 GB cache) made 21.9 k at ~360 MB/s with its image
   evidently still in standby. The headroom change did not bind in any leg (commit did); this is the (A′)
   decode-cache vs file-cache trade-off, unchanged.
+  **Reopened 2026-12-15, fixed 2026-12-17 (uncommitted at the time of writing):** the golden bzip2 leg started
+  with 32.5 GB of resident file cache (not the suite's: its MEM lines show under 1 GB throughout; whose, not
+  found) and 4.8 GB free. Loading took free memory to 1.7 GB, and the cache sat at its 1 GiB floor for 12 min,
+  `MEM shrink` every 2 s, until a scratch process pushed the file cache out (mapped sparse file, no commit:
+  28.6 -> 2.9 GB in 24 s) and it grew at once. Cause: "free memory may dip to half the reserve, and that dip
+  makes Windows let go" assumed Windows trims its cache at 4-5 GB free. That was Windows keeping up with a
+  process allocating 1 GB/s. Left alone it trims only at about 1 GB free (64 GB box), so with free memory
+  between 1 GB and half the reserve (2.56 GB) each waits for the other. Rebuilt 2026-12-16 (how: random 1 MiB
+  reads across a 2 TB sparse image, files held open - reads in order, or dense within 2 GB, go to standby and
+  don't stay resident; 25-30 GB in two minutes): the 12-14 exe stuck at a 4.5 GB cache, evicting 2-3 GB per
+  30 s, beside 23.4 GB of idle file cache and 8.5 GB of commit. Fix (`MemoryGovernor.AdjustFreeFloor`): the
+  floor of free memory goes down an eighth of the reserve at a time, to an eighth at the lowest, while free
+  memory is at the floor, the file cache isn't shrinking and there are two steps' worth, and at least 1 GiB, to
+  gain; it goes back
+  (and waits 10 min, x3 per failure) if under half of what Windows had to find came out of the file cache, or
+  if the file cache gives under a quarter step in two minutes at the lowest floor; otherwise it stays down until
+  the reserve's worth is free again.
+  Same case with the fix: floor 2.56 -> 1.92 -> 1.28 -> 0.65 GB in 22 s, cache 3.75 -> 7.6 GB in 67 s and 8 GB a
+  minute later (commit-bound from there, with the small commit sheds every such run has), file cache
+  -3.3 GB in those 67 s. Two faults found by the live runs and not by the unit
+  tests: putting the floor back when nothing more was to gain shed what had just been taken, freed commit and
+  began again (five rounds of 0.5-1.6 GB); and judging each 0.64 GB taken tripped on one Windows trim pass
+  (now judged per 1.28 GB). Cost: about 1 GB free while the caches grow, a level at which Windows trims
+  programs' working sets too (how much it took from them was not measured). The 1 GiB condition was added
+  after the last standalone live run (on a 64 GB box two steps are 1.28 GB, so it changes nothing there). Suite,
+  2026-12-17 00:11: **485/485 in 92 min** - a regression check only: the floor never moved (file cache at most
+  0.6 GB, free memory never under 19 GB, all 23 sheds commit-driven).
+  **Induced beside the golden quartet, 2026-12-17/18.** A golden run alone never meets the case: in three weeks
+  of exe logs the file cache was over the reserve on 11-30 (it appeared mid-run; not our images), on 12-15 (there
+  before the run) and in the rebuilt runs, and it stayed at 2.4-3.2 GB through the eight legs of 12-16 (the exe
+  opens its images without the random-access flag, and each leg is a new process). So each Dokan leg was started
+  beside a scratch process that had read 32-37 GB into the file cache as above and held it, 4.7 GB left free.
+  Run 1 (21:46; exe of 12-17 00:11): all four passed, the floor was down within 40 s of every mount and the cache
+  reached the 14-15 GB commit allows (clean 12-16: 13-14) - but with a third fault. "Five ticks at the lowest
+  floor with under a quarter step of file cache given in each" ended the lowering four times in three legs
+  while it was working: Windows gave 50-110 MB every 5 s or so, 0.3 GB/min at its slowest. Each time the caches
+  shed 1.8 GB and waited 10 min, so 12 GB of cache took 23, 24, 4 and 13 min (bzip2, gz, xz, zst). Now judged
+  over two minutes (the smallest two minutes in run 1 gave 594 MB; a quarter step is 160 MB). Run 2 (03:32;
+  corrected exe; the holder's files no longer included the gz leg's own image): all four passed, no lowering
+  given up, 12 GB after 11, 7, 4 and 4 min. Leg times, clean 12-16 / run 1 / run 2: bzip2 42:02 (12 min of it
+  starved) / 41:56 / 40:03; gz 24:52 / 42:09 / 33:36; xz 45:27 / 62 / 64 min; zst 28:37 / 180 / 192 min.
+  **What the fix does not cure:** the legs stay slower than clean, zst six times. zst did the same work as clean
+  (21.5k and 23.9k misses, cache 14.5 GB), but the 15-16 GB of the holder's file cache that stays resident (the
+  caches are commit-bound and ask for no more; Windows trims nothing with 4 GB available) leaves the standby
+  list at 4 GB against 14 clean, and the 18.9 GB compressed image comes off E: - measured in run 2: 35 MB/s at
+  13 ms a read, queue 1.1, the exe on half a core, no page-outs, ws = private; 7,468 and 7,608 SLOWREADs. For
+  scale, 11-30 (natural, unfixed): xz 222, zst 175 min. Measured on this one machine only. Suite on the final
+  code, 2026-12-18 09:17: **486/486 in 143 min** (92 the night before; every chunk slower alike, the unit and
+  list chunks included, on a machine in daytime use). Again a regression check only: the floor never moved.
   First data point after the move (golden, 2026-09-26): xz 26.4 and zst 24.1 min, the fastest on record.
   Second (golden, 2026-09-27): xz 41.7, zst 31.5 - confounded again, the other way. The move left C:\pagefile.sys
   at 2 GB initial (20 GB max), so the commit limit is RAM + 2 GB = 65.9 GB, and the governor's avail is

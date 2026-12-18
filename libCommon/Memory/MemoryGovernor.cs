@@ -49,6 +49,28 @@ namespace libCommon.Memory
         long liveNativeBytes;               // reserved-but-not-yet-freed native cache bytes (Interlocked)
         volatile MemorySample lastSample;
 
+        // How far free physical memory may be taken below half the reserve while Windows gives its file cache up
+        // for it (see AdjustFreeFloor). 0 otherwise. Read by every admit, written by the tick.
+        long freeFloorLowering;
+        readonly object freeFloorGate = new();          // the tick's own state below (two ticks can overlap)
+        MemorySample? freeFloorJudgedSample;
+        long fileCacheAtLastTick = -1;
+        long sinceLive, sinceAvail, sinceFileCache, sinceTick;   // where the caches and Windows stood at the last verdict
+        bool atLowestFloorWatching;                              // a window is open on the file cache at the lowest floor
+        long atLowestFloorSinceTick, atLowestFloorFileCache;     // when it opened, and the file cache then
+        long lowerNoSoonerThanTick = long.MinValue;
+        long waitAfterGivingUpMs = FirstWaitAfterGivingUpMs;
+        const long FirstWaitAfterGivingUpMs = 10 * 60_000, LongestWaitAfterGivingUpMs = 3 * 60 * 60_000;
+        const long VerdictWindowMs = 60_000;
+        const long StuckAtLowestFloorMs = 120_000;
+
+        /// <summary>Test seam: the clock the free-floor logic waits by.</summary>
+        internal Func<long> Clock = () => Environment.TickCount64;
+
+        /// <summary>How low the caches may take free physical memory at the moment: half the reserve, or less while
+        /// Windows is giving its file cache up (see <see cref="AdjustFreeFloor"/>).</summary>
+        public long FreeFloorBytes => reserveBytes / 2 - Volatile.Read(ref freeFloorLowering);
+
         readonly object registryLock = new();
         readonly List<WeakReference<IGovernedCache>> registry = new();
         Timer? timer;
@@ -213,15 +235,168 @@ namespace libCommon.Memory
         /// the golden bzip2 leg ran nine hours without finishing.
         ///
         /// Never more than the commit headroom (cached file data is not commit; our blocks are). And free physical
-        /// memory itself may dip only to half the reserve: Windows starts trimming its cache below about 4.4 GB free on
-        /// a 64 GB box, so that dip is what makes it let go, and if it won't - a cache in active use - the caches shed
-        /// back to that floor. With no file cache above the floor this is the free memory, as before.
+        /// memory itself may dip only to a floor, because Windows gives its cache up only to a process that takes
+        /// memory while little is free: half the reserve, or lower while that proves to be what it takes (see
+        /// <see cref="AdjustFreeFloor"/>). If Windows won't let go - a cache in active use - the caches shed back to
+        /// the floor. With no file cache above the reserve this is the free memory, as before.
         /// </summary>
         long Headroom(MemorySample s)
         {
             long reclaimableFileCache = Math.Max(0, s.FileCache - reserveBytes);
-            long physicalFloorAllowance = reserveBytes - reserveBytes / 2;
+            long physicalFloorAllowance = reserveBytes - reserveBytes / 2 + Volatile.Read(ref freeFloorLowering);
             return Math.Min(Math.Min(s.AvailPhys + reclaimableFileCache, s.AvailPageFile), s.AvailPhys + physicalFloorAllowance);
+        }
+
+        /// <summary>
+        /// Lowers the floor of free physical memory, a step at a time, while that floor is all that holds the caches
+        /// back from a file cache Windows isn't giving up, and puts it back when lowering it doesn't pay.
+        ///
+        /// Why: half the reserve was meant to be low enough that Windows trims its cache (the 2026-10-09 probe saw it
+        /// keep 4-5 GB free on a 64 GB box, but that was Windows keeping up with a process allocating a gigabyte a
+        /// second). Left alone it trims only once about 1 GB is free on that box, measured 2026-12-16 against 25-30 GB
+        /// of resident file cache. Above that it does nothing, and the governor, wanting 2.56 GB free before it grew,
+        /// took nothing: each waited for the other. On 2026-12-15, with 32 GB of another program's cached file data
+        /// resident, the golden bzip2 leg's cache sat at its 1 GiB floor until the file cache was pushed out by hand.
+        /// Rebuilt on 2026-12-16, the cache stuck at 4.5 GB, evicting 2-3 GB every 30 s, with 23 GB of idle file
+        /// cache and 8.5 GB of commit beside it.
+        ///
+        /// So the level at which Windows lets go is found, not assumed. While free memory is at the floor, the file
+        /// cache is not shrinking, and there is cache and commit to grow into (two steps' worth), the floor goes down
+        /// an eighth of the reserve at a time, to an eighth of the reserve at the lowest (654 MB of 5.11 GB: three
+        /// steps, 20 s or so). What the caches then take beyond the free memory is checked against what the file cache
+        /// gave: under half means Windows is trimming programs to feed us (a cache in use), and a file cache that gives
+        /// under a quarter step in two minutes at the lowest floor isn't being trimmed at all. Either way the floor
+        /// returns to half the reserve, the caches shed back to it, and the next try waits: 10 minutes, three times as
+        /// long after each failure, 3 hours at most. Otherwise the floor stays down until the reserve's worth of
+        /// memory is free again, also when there is nothing more to gain: the reserve is then kept as idle file cache,
+        /// of which Headroom still counts only what is above the reserve.
+        ///
+        /// With it, in the rebuilt case (2026-12-17): 3.75 to 7.6 GB of cache in 67 s and 8 GB a minute later, where
+        /// commit stopped it; in those 67 s the file cache gave 3.3 GB and free memory fell 1.5 GB. The cost: free
+        /// memory is at about 1 GB while the caches grow, a level at which Windows trims programs' working sets as
+        /// well as its cache. How much it took from them the runs don't show (the file cache and free memory together
+        /// gave more than the caches took).
+        ///
+        /// And beside the golden quartet (2026-12-18; before each leg another process read 35-37 GB into the file
+        /// cache and held it, leaving 4.7 GB free): the floor was down within 40 s of each mount and the cache at
+        /// 12 GB after 4 to 11 minutes, then at the 14-15 GB that commit allowed, as in a clean run. That is all this
+        /// does. The legs were still slower than clean ones (xz 64 min against 45, zst 3 h 11 against 29 min): the
+        /// 15-16 GB of file cache left resident kept Windows' standby list at 4 GB, where a clean run has 14, so the
+        /// compressed image came off the disk (zst: 35 MB/s at 13 ms a read, the exe on half a core).
+        /// </summary>
+        void AdjustFreeFloor(MemorySample s)
+        {
+            lock (freeFloorGate)
+            {
+                if (ReferenceEquals(s, freeFloorJudgedSample)) return;   //the sampler gave nothing new to judge by
+                freeFloorJudgedSample = s;
+                long fileCacheBefore = fileCacheAtLastTick < 0 ? s.FileCache : fileCacheAtLastTick;
+                fileCacheAtLastTick = s.FileCache;
+
+                long now = Clock();
+                long step = reserveBytes / 8;
+                long lowering = freeFloorLowering;
+                long floor = reserveBytes / 2 - lowering;
+                long lowestFloor = reserveBytes / 2 - 3 * step;
+                long slack = Math.Min(128L << 20, step);
+                long live = Interlocked.Read(ref liveNativeBytes);
+
+                if (s.AvailPhys >= reserveBytes)
+                {
+                    if (lowering != 0) SetFreeFloorLowering(0, s, "memory is free again");
+                    atLowestFloorWatching = false;
+                    return;
+                }
+
+                //Worth going lower for: two steps' worth that the caches could still take if Windows gave its cache
+                //up, and a gigabyte at the least (on a machine whose reserve is 1 GiB a step is 128 MB: not worth
+                //taking its free memory down to that for). When there is less (the commit headroom is used up, say),
+                //the floor stays where it got to: the first version put it back, the caches shed what they had just
+                //taken, which freed commit, and it all began again (five rounds in the first live run, each
+                //evicting 0.5-1.6 GB).
+                long toGain = Math.Min(s.AvailPhys + Math.Max(0, s.FileCache - reserveBytes), s.AvailPageFile) - reserveBytes;
+                bool worthLowering = toGain >= Math.Max(2 * step, 1L << 30);
+                bool held = s.AvailPhys <= floor + slack;                        //the floor is what holds the caches
+                bool cacheShrinking = fileCacheBefore - s.FileCache >= step / 4; //Windows trimmed its cache since the last tick
+
+                if (lowering == 0)
+                {
+                    if (!worthLowering || !held || cacheShrinking || now < lowerNoSoonerThanTick) return;
+                    (sinceLive, sinceAvail, sinceFileCache, sinceTick) = (live, s.AvailPhys, s.FileCache, now);
+                    atLowestFloorWatching = false;
+                    SetFreeFloorLowering(step, s, "free memory is at the floor and Windows isn't trimming its file cache");
+                    return;
+                }
+
+                //A verdict on what the caches took since the last one. What didn't come out of free memory, Windows
+                //had to trim from somewhere: at least half of that should be file cache. Judged two steps at a
+                //time, not sooner: Windows trims in passes some 10 s apart (0.1 to 1.2 GB of file cache each, in
+                //the live runs), and a verdict on less than a pass or two is a verdict on when the pass fell.
+                long taken = live - sinceLive;
+                long trimmedForUs = taken - Math.Max(0, sinceAvail - s.AvailPhys);
+                if (trimmedForUs >= 2 * step)
+                {
+                    long given = sinceFileCache - s.FileCache;
+                    if (given * 2 < trimmedForUs)
+                    {
+                        GiveUpLowering(now, s, $"of {Fmt(trimmedForUs)} that Windows had to find for the caches, its file cache gave {Fmt(given)}: it is trimming programs instead");
+                        return;
+                    }
+                    waitAfterGivingUpMs = FirstWaitAfterGivingUpMs;   //the file cache paid: it works
+                    (sinceLive, sinceAvail, sinceFileCache, sinceTick) = (live, s.AvailPhys, s.FileCache, now);
+                }
+                else if (now - sinceTick >= VerdictWindowMs)
+                {
+                    //too little taken to judge by, and other programs' own changes would soon outweigh it
+                    (sinceLive, sinceAvail, sinceFileCache, sinceTick) = (live, s.AvailPhys, s.FileCache, now);
+                }
+
+                if (floor > lowestFloor)
+                {
+                    if (worthLowering && held && !cacheShrinking)
+                        SetFreeFloorLowering(lowering + step, s, "free memory is at the floor and Windows still isn't trimming its file cache");
+                    return;
+                }
+
+                //At the lowest floor: is Windows giving its file cache up at all? Judged over two minutes, not tick
+                //by tick. Beside a golden run (2026-12-17) it trimmed in passes of 50-110 MB some 5 s apart, 0.3 GB
+                //a minute at its slowest, with free memory at the floor between passes; "five ticks at the floor
+                //and under a quarter step given in each" was met in three legs of four while the file cache was
+                //going down, and each time the caches shed 1.8 GB and waited ten minutes. The smallest two minutes
+                //in those four legs gave 594 MB.
+                if (!worthLowering)
+                {
+                    atLowestFloorWatching = false;   //nothing more to gain: not stuck, and the floor stays
+                    return;
+                }
+                if (!atLowestFloorWatching)
+                {
+                    (atLowestFloorWatching, atLowestFloorSinceTick, atLowestFloorFileCache) = (true, now, s.FileCache);
+                    return;
+                }
+                if (now - atLowestFloorSinceTick < StuckAtLowestFloorMs) return;
+                if (held && atLowestFloorFileCache - s.FileCache < step / 4)
+                    GiveUpLowering(now, s, $"free memory is at the lowest floor and the file cache gave {Fmt(Math.Max(0, atLowestFloorFileCache - s.FileCache))} in {(now - atLowestFloorSinceTick) / 1000} s: Windows isn't giving it up");
+                else
+                    (atLowestFloorSinceTick, atLowestFloorFileCache) = (now, s.FileCache);
+            }
+        }
+
+        void GiveUpLowering(long now, MemorySample s, string why)
+        {
+            lowerNoSoonerThanTick = now + waitAfterGivingUpMs;
+            long waitedMin = waitAfterGivingUpMs / 60_000;
+            waitAfterGivingUpMs = Math.Min(waitAfterGivingUpMs * 3, LongestWaitAfterGivingUpMs);
+            atLowestFloorWatching = false;
+            SetFreeFloorLowering(0, s, $"{why}; not trying again for {waitedMin} min");
+        }
+
+        void SetFreeFloorLowering(long lowering, MemorySample s, string why)
+        {
+            long before = FreeFloorBytes;
+            Volatile.Write(ref freeFloorLowering, lowering);
+            if (TelemetryLog.Enabled)
+                TelemetryLog.Logger.Information($"MEM free floor: {Fmt(FreeFloorBytes)} (was {Fmt(before)}): {why} | avail {Fmt(s.AvailPhys)}, file cache {Fmt(s.FileCache)}, commit avail {Fmt(s.AvailPageFile)}, cache {Fmt(Interlocked.Read(ref liveNativeBytes))}");
         }
 
         public void CountHit() => Interlocked.Increment(ref hits);
@@ -341,6 +516,7 @@ namespace libCommon.Memory
             if (measured)
             {
                 var s = lastSample;
+                AdjustFreeFloor(s);
                 long headroom = Headroom(s);
                 long slack = Math.Min(128L << 20, reserveBytes / 8);
                 if (headroom < reserveBytes - slack)
@@ -451,7 +627,7 @@ namespace libCommon.Memory
 
             //telemetry: the test analyses read it from the log file; a user running the exe gets none of it
             TelemetryLog.Logger.Information(
-                $"MEM {state}: avail {Fmt(s.AvailPhys)}, file cache {Fmt(s.FileCache)}, commit avail {Fmt(s.AvailPageFile)}, headroom {Fmt(headroom)} (reserve {Fmt(reserveBytes)}) | cache {Fmt(cached)} in {streams} stream(s), {slots} slots | " +
+                $"MEM {state}: avail {Fmt(s.AvailPhys)}, file cache {Fmt(s.FileCache)}, commit avail {Fmt(s.AvailPageFile)}, headroom {Fmt(headroom)} (reserve {Fmt(reserveBytes)}{(Volatile.Read(ref freeFloorLowering) != 0 ? $", free floor {Fmt(FreeFloorBytes)}" : "")}) | cache {Fmt(cached)} in {streams} stream(s), {slots} slots | " +
                 $"in-flight {Fmt(inFlight)} | pool out {Fmt(Buffers.RentedOutBytes)} | {elapsed / 1000}s: hits {h:N0} misses {m:N0} evicted {ev:N0} ({Fmt(evb)}) " +
                 $"redecodes {rd:N0} over-reserve {over:N0}{(oom > 0 ? $" oom-retries {oom:N0}" : "")} gen2 {gen2} | ws {Fmt(ws)} private {Fmt(priv)}");
 
