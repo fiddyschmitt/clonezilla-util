@@ -963,6 +963,54 @@ copy, but it trends toward memory exhaustion and a few fragmented files are path
   scale, 11-30 (natural, unfixed): xz 222, zst 175 min. Measured on this one machine only. Suite on the final
   code, 2026-12-18 09:17: **486/486 in 143 min** (92 the night before; every chunk slower alike, the unit and
   list chunks included, on a machine in daytime use). Again a regression check only: the floor never moved.
+  **Compressed input read a span at a time, 2026-12-18/19 (`ReadAheadStream`; uncommitted at the time of
+  writing).** Why zst stayed slow beside a held file cache: the seekable decoders pull compressed input through
+  one locked source in small pieces (zstd 512 KiB, xz 1 MiB, gzip 128 KiB), so with 16 readers the
+  pieces reach E: (a hard disk) in turn and nearly each one pays a seek. A scratch program reading the zst
+  image's 13 MiB spans, 16 in progress and taken in turn: 1.9 spans/s in 512 KiB pieces, 3.2 in 1 MiB, 5.6 in
+  4 MiB, 7.5 in 8 MiB, 9.3 whole. So the compressed stream is wrapped (zstd, gzip, xz; bzip2 reads whole blocks
+  already): told the index points' compressed offsets, a read it can't serve fetches to the next point and one
+  piece beyond in one request (16 MiB at most) into a pooled array, kept until the reader reaches the span's
+  end, 5 s idle, or 24 newer ones. No package release.
+  Run 3 (12-18 20:06, induced as runs 1-2; exe = `4f9e094` + the wrapper): all four passed. zst **1 h 54 min
+  (run 2: 3 h 11)** with half as many misses again (35.5k / 23.9k: others' commit was 2.7 GB higher, cache
+  10-11.6 GB against 14.5): 0.19 s of the leg per miss against 0.48, E: 91 MB/s against 36, SLOWREADs 465
+  against 7,608. gz and xz came out slower than run 2 (39:49 / 33:43, 77 / 64 min), so each was run both ways
+  in one night (12-19 01:06-06:41; two builds of one tree, one of them telling the wrapper no span starts, so
+  every read goes straight through; induced as before):
+
+  | leg | read-ahead | time | misses | cache max | others' commit | per miss | E: MB/s | SLOWREADs |
+  |---|---|---|---|---|---|---|---|---|
+  | gz | off | 58:39 | 45.5k | 10.1 GB | 46-48 GB | 77.5 ms | 22.7 | 117 |
+  | gz | on | 43:51 | 36.3k | 11.5 GB | 45.1 GB | 72.7 ms | 26.2 | 76 |
+  | xz | off | 1 h 57 | 33.1k | 11.4 GB | 45.3 GB | 214 ms | 28.3 | 513 |
+  | xz | on | 1 h 43 | 34.3k | 10.9 GB | 45.2 GB | 181 ms | 34.4 | 378 |
+
+  The xz pair is the like-for-like one: 12% off the leg, 15% off each miss. The gz pair's 25% is mostly its
+  smaller cache in the "off" leg; per miss it is 6%. Per miss, gz's 17 reads became 1.75 fetches (2.1 MiB
+  either way) and xz's 7 reads one fetch (7.3 MiB, 7.7 with the piece beyond). So run 3's slower gz and xz
+  were the machine, not the wrapper: a VM that is not ours (wireshark-ci) ran on 5-8 of the 12 cores from run 3
+  on, total CPU 97-100% in every leg against 49-59% in run 2, and the cache was 3 GB smaller. For the same
+  reason tonight's times don't compare with runs 1-3.
+  zst on the kept build straight after (06:43): passed in 2 h 38 min with 51.3k misses. For two hours 0.21 s
+  a miss as in run 3 (33.6k misses, cache 7-11 GB, E: 83-100 MB/s). Then other programs: from 08:47 Windows
+  took 4 GB off the exe's working set with 4.4 GB available and the floor not lowered (it wrote them out at
+  09:01), and at 09:07 something committed 9 GB for ten minutes, which the governor answered as it should
+  (cache shed to its 1 GiB floor, the "Memory is short" warning, 10 GB again by 09:19) at the cost of 12.4k
+  misses in the last 22 min. Which program, not recorded (Chrome got busy at that minute).
+  bzip2 (not wrapped) closed the night at 09:25: passed in 1 h 8 min (run 3: 42) with the same 174k misses,
+  on a machine at 94-98% CPU. Others' commit had fallen to 39-44 GB, so for once free memory and not commit
+  bound the cache for a whole leg: the floor was down for 48 of its 69 min, free memory mostly under 1 GB,
+  10-12 pages a second to the paging file, the paging check silent as it should be, cache 10.7 GB after
+  15 min and 17 GB at the end. The two-minute rule ended the lowering twice (09:46, 10:10: the file cache had
+  given 115 and 77 MB in two minutes; a quarter step is 160). Each time the caches shed (2.4 and 3.9 GB) and
+  the next try ten minutes later got more out of Windows (4.4 GB in 14 min, then 1.9 in 14). Left as it is:
+  the rule did what it says, at the cost of those sheds; whether to stay down while nothing is being paged
+  out, now that paging is seen directly, is open.
+  Found on the way, not changed: a zst miss reads about 23 MiB of compressed input with and without the
+  wrapper, not 13, because ZstdSeekable's index points are 64 MiB of output apart and the cache asks for 32 MiB
+  halves, so a miss on a second half decodes the first again (closer points would double the index; keeping
+  the first half when the second is asked for is the other way).
   First data point after the move (golden, 2026-09-26): xz 26.4 and zst 24.1 min, the fastest on record.
   Second (golden, 2026-09-27): xz 41.7, zst 31.5 - confounded again, the other way. The move left C:\pagefile.sys
   at 2 GB initial (20 GB max), so the commit limit is RAM + 2 GB = 65.9 GB, and the governor's avail is

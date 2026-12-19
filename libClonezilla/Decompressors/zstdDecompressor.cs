@@ -54,8 +54,10 @@ namespace libClonezilla.Decompressors
                         return null;
                     }
 
-                    var indexedStream = new ZstdIndexedStream(CompressedStream, index, leaveOpen: true);
-                    return new SeekableZstdStream(indexedStream, index);
+                    //the decoder asks for its input 512 KB at a time; fetch each span whole (ReadAheadStream has the measurements)
+                    var readAhead = new ReadAheadStream(CompressedStream, index.Points.Select(point => point.CompressedOffset), Path.GetFileName(indexFilename));
+                    var indexedStream = new ZstdIndexedStream(readAhead, index, leaveOpen: true);
+                    return new SeekableZstdStream(indexedStream, index, readAhead);
                 }
                 catch (Exception ex)
                 {

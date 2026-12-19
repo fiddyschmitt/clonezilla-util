@@ -33,9 +33,23 @@ namespace libClonezilla.Decompressors
             try
             {
                 CompressedStream.Seek(0, SeekOrigin.Begin);
-                var indexed = XzBlockIndexedStream.Open(CompressedStream, leaveOpen: true);
+                //The decoder asks for its input 1 MB at a time; fetch a block whole, or 16 MB of it at a time
+                //(ReadAheadStream has the measurements). The blocks are known only once the container has been
+                //parsed through it, and until then it reads nothing ahead.
+                var readAhead = new ReadAheadStream(CompressedStream, "xz blocks");
+                XzBlockIndexedStream indexed;
+                try
+                {
+                    indexed = XzBlockIndexedStream.Open(readAhead, leaveOpen: true);
+                }
+                catch
+                {
+                    readAhead.Dispose();
+                    throw;
+                }
+                readAhead.SetSpanStarts(indexed.Container.Blocks.Select(block => block.CompressedStart));
                 Log.Information($"xz: serving random access from the native block index ({indexed.Container.BlockCount} blocks).");
-                return new SeekableXzStream(indexed, indexed.GetRecommendation, indexed.CreateView);
+                return new SeekableXzStream(indexed, indexed.GetRecommendation, indexed.CreateView, readAhead);
             }
             catch (XzFormatException openError)
             {
@@ -50,7 +64,7 @@ namespace libClonezilla.Decompressors
                     if (container.BlockCount == 1)
                     {
                         //single-block: no native index. Build the checkpoint index if we have a cache folder.
-                        return GetSeekableStreamViaCheckpointIndex();
+                        return GetSeekableStreamViaCheckpointIndex(container.Blocks[0].CompressedStart);
                     }
 
                     Log.Warning($"xz: the native block index could not be opened ({openError.Message}) although the stream has {container.BlockCount} blocks. Falling back to sequential decoding.");
@@ -69,7 +83,8 @@ namespace libClonezilla.Decompressors
             }
         }
 
-        Stream? GetSeekableStreamViaCheckpointIndex()
+        /// <param name="blockStart">Where the stream's one Block (its header) starts in the compressed file.</param>
+        Stream? GetSeekableStreamViaCheckpointIndex(long blockStart)
         {
             if (PartitionCache == null)
             {
@@ -108,12 +123,18 @@ namespace libClonezilla.Decompressors
                     return null;
                 }
 
-                var stream = new XzIndexedStream(CompressedStream, index, leaveOpen: true);
+                //The decoder asks for its input 1 MB at a time; fetch each span whole (ReadAheadStream has the
+                //measurements). A checkpoint's offset counts from the Block's payload, which follows the Block
+                //Header: its first byte gives its size, (value + 1) * 4.
+                CompressedStream.Seek(blockStart, SeekOrigin.Begin);
+                var payloadStart = blockStart + (CompressedStream.ReadByte() + 1) * 4;
+                var readAhead = new ReadAheadStream(CompressedStream, index.Points.Select(point => payloadStart + point.CompressedOffset), Path.GetFileName(indexFilename));
+                var stream = new XzIndexedStream(readAhead, index, leaveOpen: true);
                 return new SeekableXzStream(stream, start =>
                 {
                     var r = stream.GetRecommendation(start);
                     return (r.Start, r.End);
-                }, stream.CreateView);
+                }, stream.CreateView, readAhead);
             }
             catch (Exception ex)
             {
