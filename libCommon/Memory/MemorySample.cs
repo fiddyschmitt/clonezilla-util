@@ -22,6 +22,11 @@ namespace libCommon.Memory
         /// <summary>The system file cache's working set: Windows' cached file data, which it counts as in use
         /// rather than available, yet gives up first when a process needs memory. 0 when it can't be read.</summary>
         public long FileCache { get; init; }
+
+        /// <summary>Pages Windows has written to the paging file since it started: a 32-bit count, so it wraps.
+        /// Programs' memory being paged out is how the governor would see that its caches are taking from them
+        /// rather than from the file cache. -1 when it can't be read.</summary>
+        public long PageFilePagesWritten { get; init; } = -1;
     }
 
     /// <summary>
@@ -32,7 +37,7 @@ namespace libCommon.Memory
     /// </summary>
     static class Win32MemorySampler
     {
-        static bool warned, fileCacheWarned;
+        static bool warned, fileCacheWarned, pageFileWarned;
 
         public static MemorySample? TrySample(long liveNativeBytes)
         {
@@ -49,6 +54,7 @@ namespace libCommon.Memory
                         LiveNativeAtSample = liveNativeBytes,
                         Tick = Environment.TickCount64,
                         FileCache = FileCacheWorkingSet(),
+                        PageFilePagesWritten = PagesWrittenToPageFile(),
                     };
                 }
             }
@@ -94,6 +100,44 @@ namespace libCommon.Memory
             }
             return 0;
         }
+
+        //The count that the "Pages Output/sec" counter is the rate of: SYSTEM_PERFORMANCE_INFORMATION's
+        //DirtyPagesWriteCount, a ULONG at offset 96 of a structure that is 344 bytes on Windows 10 and 11. Checked on
+        //the test box (Windows 11 build 28000, 2026-12-19): it equalled that counter's raw value to the page
+        //(4,243,843), and the fields at 44, 48 and 52 (available pages, committed pages, commit limit) equalled
+        //GlobalMemoryStatusEx's figures. Pages written to mapped files are counted elsewhere (offset 104).
+        static long PagesWrittenToPageFile()
+        {
+            try
+            {
+                for (int attempt = 0; attempt < 2; attempt++)
+                {
+                    var info = new byte[performanceInformationSize];
+                    int status = NtQuerySystemInformation(SystemPerformanceInformation, info, info.Length, out int wanted);
+                    if (status == 0) return BitConverter.ToUInt32(info, DirtyPagesWriteCountOffset);
+                    if (status == StatusInfoLengthMismatch && wanted != performanceInformationSize && wanted >= DirtyPagesWriteCountOffset + 4 && wanted <= 4096)
+                    {
+                        performanceInformationSize = wanted;   //another Windows' size of the structure; the fields this far in have not moved
+                        continue;
+                    }
+                    if (!pageFileWarned) { pageFileWarned = true; Log.Debug($"MEM: could not read the paging file's write count (NTSTATUS 0x{status:X8}); not watching it."); }
+                    break;
+                }
+            }
+            catch (Exception ex)
+            {
+                if (!pageFileWarned) { pageFileWarned = true; Log.Debug($"MEM: could not read the paging file's write count ({ex.Message}); not watching it."); }
+            }
+            return -1;
+        }
+
+        static int performanceInformationSize = 344;
+        const int SystemPerformanceInformation = 2;
+        const int DirtyPagesWriteCountOffset = 96;
+        const int StatusInfoLengthMismatch = unchecked((int)0xC0000004);
+
+        [DllImport("ntdll.dll")]
+        static extern int NtQuerySystemInformation(int infoClass, byte[] info, int length, out int returnLength);
 
         const int SystemFileCacheInformation = 21;
 

@@ -1011,6 +1011,26 @@ copy, but it trends toward memory exhaustion and a few fragmented files are path
   wrapper, not 13, because ZstdSeekable's index points are 64 MiB of output apart and the cache asks for 32 MiB
   halves, so a miss on a second half decodes the first again (closer points would double the index; keeping
   the first half when the second is asked for is the other way).
+  **The free floor's "trimming programs" verdict replaced by the paging file's write count, 2026-12-18/19
+  (uncommitted at the time of writing).** Run 3's zst leg ended a lowering that was working, 43 s into the
+  leg: with compressed input arriving a span at a time the caches grew 2 GB in the 19 s after the floor
+  reached its lowest, out of memory the mount had just freed and Windows' modified list as much as out of the
+  file cache (0.4 GB by then), and "under half out of the file cache" read that as programs being trimmed. The
+  caches shed 1.5 GB and the floor stayed up ten minutes (commit-bound by then, so it cost nothing that time).
+  Now both halves are seen, not inferred: the lowering ends if, within one minute with the floor down, the
+  caches take an eighth of the reserve and Windows writes as much to the paging file
+  (`SYSTEM_PERFORMANCE_INFORMATION.DirtyPagesWriteCount`, the count "Pages Output/sec" is the rate of: equal to
+  that counter's raw value to the page on this box). Why the caches must be growing too: in run 3's gz leg
+  Windows wrote 1.8 GB to the paging file in 90 s a quarter of an hour after the floor went down, with the
+  caches at what commit allowed - its modified list (3 GB since the mount's first seconds) being written at
+  last, not memory being found for us; the write count alone would have ended that lowering for nothing.
+  All six legs of 12-19 ran with this check: the floor was down within 70 s of each leg's start, and the check
+  ended no lowering (0-12 pages a second written to the paging file on average; 80 in the zst leg, from the
+  09:01 write-out, when the floor was not lowered). Not shown live: the check firing on paging that is real
+  (unit tests only; a scratch process that emptied its own 3 GiB working set got nothing written in 7 min
+  with 37 GB free).
+  Suite on both changes, 2026-12-19 10:37: **500/500 in 102 min** (14 new unit tests: 12 for the wrapper, 2
+  for the check), the only error lines in the exe's logs those of the argument tests.
   First data point after the move (golden, 2026-09-26): xz 26.4 and zst 24.1 min, the fastest on record.
   Second (golden, 2026-09-27): xz 41.7, zst 31.5 - confounded again, the other way. The move left C:\pagefile.sys
   at 2 GB initial (20 GB max), so the commit limit is RAM + 2 GB = 65.9 GB, and the governor's avail is

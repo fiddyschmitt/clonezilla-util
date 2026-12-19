@@ -187,15 +187,16 @@ namespace clonezilla_util_tests.Memory
             Assert.AreEqual(384 * MB, g.FreeFloorBytes, "a gigabyte to gain should");
         }
 
-        //A file cache in use is not given up: Windows finds the memory by trimming other programs instead, which the
-        //reserve exists to prevent. So what the caches take under the lowered floor must show up as file cache given,
-        //or the floor goes back, and is tried again only after a wait that grows with each failure.
+        //A file cache in use is not given up: Windows finds the memory by paging other programs out, which the reserve
+        //exists to prevent. It shows as pages written to the paging file while the caches grow with the floor down.
+        //A step's worth of each within a minute puts the floor back, and it is tried again only after a wait that
+        //grows with each failure.
         [TestMethod]
-        public void AFileCacheThatDoesNotPay_EndsTheLowering_AndIsTriedAgainLater()
+        public void WindowsPagingProgramsOut_EndsTheLowering_AndItIsTriedAgainLater()
         {
             const long MB = 1L << 20;
             long clock = 1_000_000;
-            var fs = new FakeSampler(60 * GB);
+            var fs = new FakeSampler(60 * GB) { PageFilePagesWritten = uint.MaxValue - 1000 };   //Windows' count is about to wrap
             var g = Gov(fs, reserve: 8 * GB);   //floor of free memory 4 GB, lowered 1 GB at a time
             g.Clock = () => clock;
             var a = new FakeCache(g, "A");
@@ -206,15 +207,13 @@ namespace clonezilla_util_tests.Memory
             g.Tick();
             Assert.AreEqual(3 * GB, g.FreeFloorBytes, "held at the floor: one step down");
 
-            //the caches take 2.25 GB over three ticks; free memory comes back each time, but not from the file cache
-            for (int tick = 0; tick < 3; tick++)
-            {
-                for (int i = 0; i < 3; i++) a.Add(256 * MB, touch++);
-                fs.Avail = 4 * GB;
-                g.Tick();
-            }
-            Assert.AreEqual(4 * GB, g.FreeFloorBytes, "2.25 GB taken and no file cache given: the floor should be back at half the reserve");
-            Assert.AreEqual(21, a.SlotCount, "free memory is at the floor again, so nothing is shed");
+            //in each of three seconds the caches take 512 MB and 400 MB goes to the paging file
+            void ASecondOfPaging() { clock += 1000; a.Add(256 * MB, touch++); a.Add(256 * MB, touch++); fs.WritesToThePagingFile(400 * MB); g.Tick(); }
+            ASecondOfPaging(); ASecondOfPaging();
+            Assert.AreEqual(3 * GB, g.FreeFloorBytes, "800 MB written is under a step's worth");
+            ASecondOfPaging();
+            Assert.AreEqual(4 * GB, g.FreeFloorBytes, "1.5 GB taken and 1.2 GB written to the paging file within a minute: the floor should be back at half the reserve");
+            Assert.AreEqual(12 + 6, a.SlotCount, "free memory is at that floor, so nothing is shed");
 
             g.Tick();
             Assert.AreEqual(4 * GB, g.FreeFloorBytes, "and it should not be lowered again at once");
@@ -224,17 +223,90 @@ namespace clonezilla_util_tests.Memory
             Assert.AreEqual(3 * GB, g.FreeFloorBytes, "after ten minutes it is tried again");
 
             //a second failure waits three times as long
-            for (int tick = 0; tick < 3; tick++)
-            {
-                for (int i = 0; i < 3; i++) a.Add(256 * MB, touch++);
-                fs.Avail = 4 * GB;
-                g.Tick();
-            }
+            ASecondOfPaging(); ASecondOfPaging(); ASecondOfPaging();
             Assert.AreEqual(4 * GB, g.FreeFloorBytes, "the second try should have ended like the first");
             clock += 10 * 60_000 + 1; g.Tick();
             Assert.AreEqual(4 * GB, g.FreeFloorBytes, "ten minutes is not enough the second time");
             clock += 20 * 60_000; g.Tick();
             Assert.AreEqual(3 * GB, g.FreeFloorBytes, "thirty minutes is");
+
+            //paging spread thin is the machine's ordinary business: with the caches taking 1.25 GB a minute,
+            //400 MB a minute to the paging file for five minutes ends nothing
+            for (int second = 1; second <= 300; second++)
+            {
+                clock += 1000;
+                if (second % 60 == 30) fs.WritesToThePagingFile(400 * MB);
+                if (second % 12 == 0) a.Add(256 * MB, touch++);
+                g.Tick();
+            }
+            Assert.AreEqual(3 * GB, g.FreeFloorBytes, "under a step's worth written in any one minute should leave the floor lowered");
+            Assert.AreEqual(12 + 12 + 25, a.SlotCount, "and nothing should have been shed");
+        }
+
+        //2026-12-18, the golden gz leg: a quarter of an hour after the floor went down, with the caches at what commit
+        //allowed, Windows wrote 1.8 GB to the paging file in 90 s (its modified list, filled when memory was short at
+        //the start). No memory was being found for the caches then, so it is no reason to put the floor back.
+        [TestMethod]
+        public void PagingWhileTheCachesAreNotGrowing_IsNoReasonToEndTheLowering()
+        {
+            const long MB = 1L << 20;
+            long clock = 1_000_000;
+            var fs = new FakeSampler(60 * GB);
+            var g = Gov(fs, reserve: 8 * GB);   //floor of free memory 4 GB, lowered 1 GB at a time
+            g.Clock = () => clock;
+            var a = new FakeCache(g, "A");
+            long touch = 100;
+            for (int i = 0; i < 12; i++) a.Add(256 * MB, touch++);
+
+            fs.Avail = 4 * GB; fs.FileCache = 30 * GB;
+            g.Tick();
+            Assert.AreEqual(3 * GB, g.FreeFloorBytes, "held at the floor: one step down");
+
+            //commit is used up: the caches stay as they are, give or take a span
+            fs.AvailPageFile = 8 * GB; fs.Avail = 3500 * MB;
+            for (int second = 1; second <= 90; second++)
+            {
+                clock += 1000;
+                fs.WritesToThePagingFile(20 * MB);
+                if (second % 30 == 0) a.Add(256 * MB, touch++);
+                g.Tick();
+                Assert.AreEqual(3 * GB, g.FreeFloorBytes, $"second {second}: 1.8 GB written out while the caches took almost nothing should leave the floor lowered");
+            }
+        }
+
+        //2026-12-18, the golden zst leg once compressed input was read a span at a time: in the 19 s after the floor
+        //reached its lowest the caches took 2 GB, out of memory the mount had just freed and Windows' modified list as
+        //much as out of the file cache, which had given 0.4 GB by then. Nothing was written to the paging file. Judged
+        //by the file cache's share of what the caches took, that ended a lowering that was working.
+        [TestMethod]
+        public void CachesGrowingFasterThanTheFileCacheShrinks_IsNoReasonToEndTheLowering()
+        {
+            const long MB = 1L << 20;
+            long clock = 1_000_000;
+            var fs = new FakeSampler(60 * GB);
+            var g = Gov(fs, reserve: 8 * GB);   //floor of free memory 4 GB; the lowest 1 GB
+            g.Clock = () => clock;
+            var a = new FakeCache(g, "A");
+            long touch = 100;
+            for (int i = 0; i < 12; i++) a.Add(256 * MB, touch++);
+
+            fs.Avail = 1100 * MB; fs.FileCache = 30 * GB;
+            g.Tick(); g.Tick(); g.Tick();
+            Assert.AreEqual(1 * GB, g.FreeFloorBytes, "three steps down, to an eighth of the reserve");
+            int slots = a.SlotCount;
+
+            //twenty seconds: memory keeps turning up, the caches take 256 MB of it a second, the file cache gives 16 MB
+            fs.Avail = 1400 * MB;
+            for (int second = 1; second <= 20; second++)
+            {
+                clock += 1000;
+                fs.FileCache -= 16 * MB;
+                g.Tick();
+                a.Add(256 * MB, touch++);
+                Assert.AreEqual(1 * GB, g.FreeFloorBytes, $"second {second}: 5 GB taken against 0.3 GB of file cache given, and nothing paged out, should leave the floor lowered");
+            }
+            Assert.AreEqual(slots + 20, a.SlotCount, "and nothing should have been shed");
+            Assert.AreEqual(0, g.OverReserveAdmits, "and every span should have fitted");
         }
 
         //If free memory stays at the lowest floor and the file cache doesn't go down, Windows isn't trimming at all:

@@ -55,13 +55,13 @@ namespace libCommon.Memory
         readonly object freeFloorGate = new();          // the tick's own state below (two ticks can overlap)
         MemorySample? freeFloorJudgedSample;
         long fileCacheAtLastTick = -1;
-        long sinceLive, sinceAvail, sinceFileCache, sinceTick;   // where the caches and Windows stood at the last verdict
+        long sincePagesWritten, sinceLive, sinceTick;            // the paging file's write count and the caches' size when the watch on them began, and when
         bool atLowestFloorWatching;                              // a window is open on the file cache at the lowest floor
         long atLowestFloorSinceTick, atLowestFloorFileCache;     // when it opened, and the file cache then
         long lowerNoSoonerThanTick = long.MinValue;
         long waitAfterGivingUpMs = FirstWaitAfterGivingUpMs;
         const long FirstWaitAfterGivingUpMs = 10 * 60_000, LongestWaitAfterGivingUpMs = 3 * 60 * 60_000;
-        const long VerdictWindowMs = 60_000;
+        const long PagingWindowMs = 60_000;
         const long StuckAtLowestFloorMs = 120_000;
 
         /// <summary>Test seam: the clock the free-floor logic waits by.</summary>
@@ -263,13 +263,15 @@ namespace libCommon.Memory
         /// So the level at which Windows lets go is found, not assumed. While free memory is at the floor, the file
         /// cache is not shrinking, and there is cache and commit to grow into (two steps' worth), the floor goes down
         /// an eighth of the reserve at a time, to an eighth of the reserve at the lowest (654 MB of 5.11 GB: three
-        /// steps, 20 s or so). What the caches then take beyond the free memory is checked against what the file cache
-        /// gave: under half means Windows is trimming programs to feed us (a cache in use), and a file cache that gives
-        /// under a quarter step in two minutes at the lowest floor isn't being trimmed at all. Either way the floor
-        /// returns to half the reserve, the caches shed back to it, and the next try waits: 10 minutes, three times as
-        /// long after each failure, 3 hours at most. Otherwise the floor stays down until the reserve's worth of
-        /// memory is free again, also when there is nothing more to gain: the reserve is then kept as idle file cache,
-        /// of which Headroom still counts only what is above the reserve.
+        /// steps, 20 s or so). Two things end it. The caches taking an eighth of the reserve within a minute in
+        /// which Windows writes as much to the paging file: it is paging programs out to feed them (a file cache in
+        /// use is not given up), the harm the reserve exists to prevent. And a file cache that gives under a quarter
+        /// step in two minutes at the lowest floor: it isn't being trimmed at all. Either way the floor returns to
+        /// half the reserve, the caches shed back to it, and the next try waits: 10 minutes, three times as long
+        /// after each failure, 3 hours at most.
+        /// Otherwise the floor stays down until the reserve's worth of memory is free again, also when there is
+        /// nothing more to gain: the reserve is then kept as idle file cache, of which Headroom still counts only
+        /// what is above the reserve.
         ///
         /// With it, in the rebuilt case (2026-12-17): 3.75 to 7.6 GB of cache in 67 s and 8 GB a minute later, where
         /// commit stopped it; in those 67 s the file cache gave 3.3 GB and free memory fell 1.5 GB. The cost: free
@@ -294,16 +296,20 @@ namespace libCommon.Memory
                 fileCacheAtLastTick = s.FileCache;
 
                 long now = Clock();
+                long live = Interlocked.Read(ref liveNativeBytes);
                 long step = reserveBytes / 8;
                 long lowering = freeFloorLowering;
                 long floor = reserveBytes / 2 - lowering;
                 long lowestFloor = reserveBytes / 2 - 3 * step;
                 long slack = Math.Min(128L << 20, step);
-                long live = Interlocked.Read(ref liveNativeBytes);
 
                 if (s.AvailPhys >= reserveBytes)
                 {
-                    if (lowering != 0) SetFreeFloorLowering(0, s, "memory is free again");
+                    if (lowering != 0)
+                    {
+                        waitAfterGivingUpMs = FirstWaitAfterGivingUpMs;   //it did not end in failure
+                        SetFreeFloorLowering(0, s, "memory is free again");
+                    }
                     atLowestFloorWatching = false;
                     return;
                 }
@@ -322,33 +328,38 @@ namespace libCommon.Memory
                 if (lowering == 0)
                 {
                     if (!worthLowering || !held || cacheShrinking || now < lowerNoSoonerThanTick) return;
-                    (sinceLive, sinceAvail, sinceFileCache, sinceTick) = (live, s.AvailPhys, s.FileCache, now);
+                    (sincePagesWritten, sinceLive, sinceTick) = (s.PageFilePagesWritten, live, now);
                     atLowestFloorWatching = false;
                     SetFreeFloorLowering(step, s, "free memory is at the floor and Windows isn't trimming its file cache");
                     return;
                 }
 
-                //A verdict on what the caches took since the last one. What didn't come out of free memory, Windows
-                //had to trim from somewhere: at least half of that should be file cache. Judged two steps at a
-                //time, not sooner: Windows trims in passes some 10 s apart (0.1 to 1.2 GB of file cache each, in
-                //the live runs), and a verdict on less than a pass or two is a verdict on when the pass fell.
-                long taken = live - sinceLive;
-                long trimmedForUs = taken - Math.Max(0, sinceAvail - s.AvailPhys);
-                if (trimmedForUs >= 2 * step)
+                //Is Windows paging programs out to feed the caches? Both halves are seen directly: within one
+                //minute with the floor down, the caches take a step's worth and Windows writes a step's worth to
+                //the paging file.
+                //Until 2026-12-18 it was inferred: of what the caches took beyond the fall in free memory, under
+                //half out of the file cache meant "trimming programs". Once compressed input was read a span at a
+                //time, the golden zst leg's caches grew 2 GB in the 19 s after the floor reached its lowest: out
+                //of memory the mount had just freed and Windows' modified list as much as out of the file cache,
+                //which had given 0.4 GB by then. Nothing went to the paging file, and the inference ended a
+                //lowering that was working (the caches shed 1.5 GB and the floor stayed up for ten minutes).
+                //Why the caches must be growing: in the gz leg of that run Windows wrote 1.8 GB out in 90 s, a
+                //quarter of an hour after the floor went down, with the caches at what commit allowed and losing
+                //a little. That was its modified list being written, not memory being found for the caches, and
+                //putting the floor back would have changed nothing.
+                if (s.PageFilePagesWritten >= 0 && sincePagesWritten >= 0)
                 {
-                    long given = sinceFileCache - s.FileCache;
-                    if (given * 2 < trimmedForUs)
+                    long pagedOut = unchecked((uint)(s.PageFilePagesWritten - sincePagesWritten)) * (long)Environment.SystemPageSize;
+                    long taken = live - sinceLive;
+                    if (pagedOut >= step && taken >= step)
                     {
-                        GiveUpLowering(now, s, $"of {Fmt(trimmedForUs)} that Windows had to find for the caches, its file cache gave {Fmt(given)}: it is trimming programs instead");
+                        GiveUpLowering(now, s, $"in {(now - sinceTick) / 1000} s with the floor lowered the caches took {Fmt(taken)} and Windows wrote {Fmt(pagedOut)} to the paging file: it is paging programs out to feed them");
                         return;
                     }
-                    waitAfterGivingUpMs = FirstWaitAfterGivingUpMs;   //the file cache paid: it works
-                    (sinceLive, sinceAvail, sinceFileCache, sinceTick) = (live, s.AvailPhys, s.FileCache, now);
                 }
-                else if (now - sinceTick >= VerdictWindowMs)
+                if (now - sinceTick >= PagingWindowMs || sincePagesWritten < 0)
                 {
-                    //too little taken to judge by, and other programs' own changes would soon outweigh it
-                    (sinceLive, sinceAvail, sinceFileCache, sinceTick) = (live, s.AvailPhys, s.FileCache, now);
+                    (sincePagesWritten, sinceLive, sinceTick) = (s.PageFilePagesWritten, live, now);
                 }
 
                 if (floor > lowestFloor)
@@ -376,9 +387,14 @@ namespace libCommon.Memory
                 }
                 if (now - atLowestFloorSinceTick < StuckAtLowestFloorMs) return;
                 if (held && atLowestFloorFileCache - s.FileCache < step / 4)
+                {
                     GiveUpLowering(now, s, $"free memory is at the lowest floor and the file cache gave {Fmt(Math.Max(0, atLowestFloorFileCache - s.FileCache))} in {(now - atLowestFloorSinceTick) / 1000} s: Windows isn't giving it up");
+                }
                 else
+                {
+                    waitAfterGivingUpMs = FirstWaitAfterGivingUpMs;   //it works
                     (atLowestFloorSinceTick, atLowestFloorFileCache) = (now, s.FileCache);
+                }
             }
         }
 
