@@ -1031,6 +1031,24 @@ copy, but it trends toward memory exhaustion and a few fragmented files are path
   with 37 GB free).
   Suite on both changes, 2026-12-19 10:37: **500/500 in 102 min** (14 new unit tests: 12 for the wrapper, 2
   for the check), the only error lines in the exe's logs those of the argument tests.
+  Golden, Dokan quartet, on both changes with no file cache held beside it, 2026-12-19 21:42 (VM idle,
+  others' commit 38-40 GB): **4/4 in 1.99 h** - bzip2 37:20, gz 22:37, xz 33:41, zst 25:28; no error lines,
+  the free floor never moved, nothing written to the paging file. The decode cache was commit-bound at
+  17-18.5 GB, between 12-05's and 12-16's, and so were the misses and the times:
+
+   | run | cache max | gz | xz | zst |
+   |---|---|---|---|---|
+   | 12-05 | 30-33 GB | 23:56, 11.5k misses | 26:01, 3.1k | 24:41, 1.8k |
+   | 12-19, read-ahead | 17-18.5 GB | 22:37, 19.0k | 33:41, 12.9k | 25:28, 15.6k |
+   | 12-16 | 13-14 GB | 24:52, 27.4k | 45:27, 24.1k | 28:37, 26.2k |
+
+  A straight line through the two earlier runs gives 24:22, 35:07 and 26:55 at this run's misses, so each
+  wrapped leg came in 4-7% under it: no cost from the extra copy, and two runs are too few to call it a gain.
+  Each leg starts with its image cold and Windows kept about 13 GB of it standing by, so the disk still
+  supplied a tenth of zst's compressed bytes (28,436 fetches, 381.6 GiB, 25 MiB a miss - the half
+  re-decode), a quarter of xz's and two thirds of gz's. Slow-read lines: zst 37 (138 on 12-05, 153 on
+  12-16), xz 88 (6, 137), gz 10 (3, 9). bzip2, not wrapped: 161.8k misses against 12-05's 139.7k (34:45).
+  The SMB quartet has not been run on this code (last 12-16).
   First data point after the move (golden, 2026-09-26): xz 26.4 and zst 24.1 min, the fastest on record.
   Second (golden, 2026-09-27): xz 41.7, zst 31.5 - confounded again, the other way. The move left C:\pagefile.sys
   at 2 GB initial (20 GB max), so the commit limit is RAM + 2 GB = 65.9 GB, and the governor's avail is
