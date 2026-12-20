@@ -10,7 +10,10 @@ using libCommon;
 using libCommon.Logging;
 using libCommon.Memory;
 using libCommon.Streams;
+using libDokan;
 using libPartclone;
+using libSmbMount;
+using libVFS.Mounting;
 using Serilog;
 using Serilog.Core;
 using Serilog.Events;
@@ -23,6 +26,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using static libClonezilla.Partitions.MountedPartitionImage;
@@ -52,7 +56,7 @@ namespace clonezilla_util
             InvalidArguments = 1,
             GeneralException = 2,
             PartialFailure = 3,   //the verb ran, but some items could not be processed (e.g. extract skipped files)
-            DokanNotInstalled = 4,
+            MountProviderUnavailable = 4,   //the mount provider cannot serve here: the Dokan driver is not installed
             MountFailed = 5,      //e.g. the mount point is taken by another volume
         }
 
@@ -135,7 +139,8 @@ namespace clonezilla_util
                             .WriteTo.Logger(console => console
                                 .Filter.ByExcluding(Matching.WithProperty<bool>(TelemetryLog.Property, telemetry => telemetry))
                                 .Filter.ByExcluding(Matching.WithProperty<bool>(LogFileOnly.Property, fileOnly => fileOnly))
-                                .WriteTo.Console(restrictedToMinimumLevel: LogEventLevel.Information, standardErrorFromLevel: LogEventLevel.Verbose))
+                                //(the lock is shared with ConsoleNotice, whose coloured lines must not run into these)
+                                .WriteTo.Console(restrictedToMinimumLevel: LogEventLevel.Information, standardErrorFromLevel: LogEventLevel.Verbose, syncRoot: ConsoleNotice.ConsoleLock))
                             .WriteTo.Debug(restrictedToMinimumLevel: LogEventLevel.Debug)
                             .WriteTo.File(Path.Combine(GetLogFolder(), "clonezilla-util-.log"), rollingInterval: RollingInterval.Day, restrictedToMinimumLevel: LogEventLevel.Information)
                             .CreateLogger();
@@ -166,7 +171,7 @@ namespace clonezilla_util
                 Log.Fatal(ex.Message);
                 returnCode = ex.Reason switch
                 {
-                    libClonezilla.FatalReason.DokanNotInstalled => ReturnCode.DokanNotInstalled,
+                    libClonezilla.FatalReason.MountProviderUnavailable => ReturnCode.MountProviderUnavailable,
                     libClonezilla.FatalReason.MountFailed => ReturnCode.MountFailed,
                     _ => ReturnCode.InvalidArguments,
                 };
@@ -368,21 +373,11 @@ namespace clonezilla_util
         {
             if (mountAsImageOptions.InputPaths == null) throw new Exception($"{nameof(mountAsImageOptions.InputPaths)} not specified.");
 
-            if (!TryResolveMountPoint(mountAsImageOptions.MountPoint, out var mountPoint, out var mountPointError))
+            if (!TryCreateVfs(mountAsImageOptions, out var vfs, out var mountError))
             {
-                Log.Error(mountPointError);
+                Log.Error(mountError);
                 return ReturnCode.InvalidArguments;
             }
-
-            //only an auto-chosen drive letter may silently fall back to another; a user-chosen one must not.
-            //A null mount point stays null: OnDemandVFS picks a free letter at mount time.
-            var mountPointWasAutoSelected = mountPoint == null;
-
-            var vfs = new Lazy<IVFS>(() =>
-            {
-                var result = new OnDemandVFS(PROGRAM_NAME, mountPoint, mountPointWasAutoSelected);
-                return result;
-            });
 
             var containers = PartitionContainer.FromPaths(
                 mountAsImageOptions.InputPaths.ToList(),
@@ -394,9 +389,7 @@ namespace clonezilla_util
             libClonezilla.Partitions.MountedPartitionImage.VhdxForEveryPartition = mountAsImageOptions.VhdxForEveryPartition;
             var mounted = libClonezilla.Utility.PopulateVFS(vfs, vfs.Value.RootFolder.Value, containers, DesiredContent.ImageFiles);
 
-            //the fallback can land the mount on a different letter than requested
-            var mountedAt = vfs.Value.RootFolder.Value.MountPoint;
-            Log.Information($"Mounting complete. Mounted to: {mountedAt}");
+            var mountedAt = ReportMounted(vfs.Value);
 
             //Indexing is done by now (each partition built its index as it loaded), so the disks are ready to attach.
             //Printed, not logged: the command is meant to be copied.
@@ -413,10 +406,15 @@ namespace clonezilla_util
                 Console.WriteLine(partition.VhdxIsForBitLocker
                     ? $"Windows then shows it as a locked drive: open it and enter the password or recovery key. To detach it: Dismount-DiskImage -ImagePath \"{disk}\""
                     : $"To detach it: Dismount-DiskImage -ImagePath \"{disk}\"");
+                if (vfs.Value.Provider is SmbMountProvider)
+                {
+                    //a connection to a share belongs to the logon session that made it, and an elevated PowerShell is another
+                    Console.WriteLine("An elevated PowerShell cannot open a share connected by this window. Mount with Dokan (the default) to attach the disk.");
+                }
                 Console.WriteLine();
             }
 
-            if (!mountAsImageOptions.NoExplorer) Process.Start("explorer.exe", mountedAt);
+            if (!mountAsImageOptions.NoExplorer && vfs.Value.Provider.MountsLocally) Process.Start("explorer.exe", mountedAt);
 
             ServeUntilEnter(vfs.Value);
             return ReturnCode.Success;
@@ -426,21 +424,11 @@ namespace clonezilla_util
         {
             if (mountAsFilesOptions.InputPaths == null) throw new Exception($"{nameof(mountAsFilesOptions.InputPaths)} not specified.");
 
-            if (!TryResolveMountPoint(mountAsFilesOptions.MountPoint, out var mountPoint, out var mountPointError))
+            if (!TryCreateVfs(mountAsFilesOptions, out var vfs, out var mountError))
             {
-                Log.Error(mountPointError);
+                Log.Error(mountError);
                 return ReturnCode.InvalidArguments;
             }
-
-            //only an auto-chosen drive letter may silently fall back to another; a user-chosen one must not.
-            //A null mount point stays null: OnDemandVFS picks a free letter at mount time.
-            var mountPointWasAutoSelected = mountPoint == null;
-
-            var vfs = new Lazy<IVFS>(() =>
-            {
-                var result = new OnDemandVFS(PROGRAM_NAME, mountPoint, mountPointWasAutoSelected);
-                return result;
-            });
 
             var containers = PartitionContainer.FromPaths(
                 mountAsFilesOptions.InputPaths.ToList(),
@@ -451,21 +439,105 @@ namespace clonezilla_util
 
             libClonezilla.Utility.PopulateVFS(vfs, vfs.Value.RootFolder.Value, containers, DesiredContent.Files);
 
-            //the fallback can land the mount on a different letter than requested
-            var mountedAt = vfs.Value.RootFolder.Value.MountPoint;
-            Log.Information($"Mounting complete. Mounted to: {mountedAt}");
-            if (!mountAsFilesOptions.NoExplorer) Process.Start("explorer.exe", mountedAt);
+            var mountedAt = ReportMounted(vfs.Value);
+            if (!mountAsFilesOptions.NoExplorer && vfs.Value.Provider.MountsLocally) Process.Start("explorer.exe", mountedAt);
 
             ServeUntilEnter(vfs.Value);
             return ReturnCode.Success;
         }
 
-        //Serve until Enter (or Ctrl+C), then unmount cleanly. Process exit drops the volume anyway, but only a
-        //clean unmount removes a FOLDER mount point's reparse point; otherwise the folder is left as a dead mount
-        //point until the next mount clears it (gh review F51).
+        //What both mount verbs start with: what will serve the mount (--provider) and where (--mount), both checked
+        //before anything is loaded or mounted, so a bad one fails at once with the reason (gh review F51). The provider
+        //is also asked whether it can serve here at all, and says what the user should know about it: a missing Dokan
+        //driver used to be found only after the partitions were loaded, which for a large image is after its index was
+        //built.
+        private static bool TryCreateVfs(MountVerb options, out Lazy<IVFS> vfs, out string error)
+        {
+            vfs = null!;
+            if (!TryCreateMountProvider(options, out var provider, out error)) return false;
+            if (!TryResolveMountPoint(options.MountPoint, provider, out var mountPoint, out error)) return false;
+
+            try
+            {
+                provider.Prepare();
+            }
+            catch (MountProviderUnavailableException ex)
+            {
+                var alternative = provider is DokanMountProvider
+                    ? " Or serve through the built-in SMB server, which needs no driver: --provider smb (Windows 11 24H2 or later)."
+                    : "";
+                throw new libClonezilla.FatalException(libClonezilla.FatalReason.MountProviderUnavailable, ex.Message + alternative);
+            }
+
+            //only an auto-chosen drive letter may silently fall back to another; a user-chosen one must not.
+            //A null mount point stays null: OnDemandVFS picks a free letter at mount time, or, for a provider that
+            //serves at a place of its own (an SMB share's network path), none.
+            var mountPointWasAutoSelected = mountPoint == null;
+
+            //a mount point left unusable by a killed mount of the other provider is cleared too (see OnDemandVFS)
+            IMountProvider[] otherProviders = provider is DokanMountProvider ? [new SmbMountProvider(SmbBind.Default)] : [new DokanMountProvider()];
+
+            vfs = new Lazy<IVFS>(() => new OnDemandVFS(PROGRAM_NAME, provider, mountPoint, mountPointWasAutoSelected, otherProviders));
+            return true;
+        }
+
+        //--provider: what serves the mount. The tree it serves is built the same way whichever it is.
+        private static bool TryCreateMountProvider(MountVerb options, out IMountProvider provider, out string error)
+        {
+            provider = null!;
+            error = "";
+
+            switch (options.Provider.Trim().ToLowerInvariant())
+            {
+                case "dokan":
+                    if (options.SmbBind != null)
+                    {
+                        error = "--smb-bind only applies with --provider smb.";
+                        return false;
+                    }
+                    provider = new DokanMountProvider();
+                    return true;
+
+                case "smb":
+                    var bind = SmbBind.Default;
+                    if (options.SmbBind != null && !SmbBind.TryParse(options.SmbBind, out bind, out error)) return false;
+                    provider = new SmbMountProvider(bind);
+                    return true;
+
+                default:
+                    error = $"'{options.Provider}' is not a mount provider. --provider takes dokan or smb.";
+                    return false;
+            }
+        }
+
+        //Says where the mount is, and returns it: a drive letter (the fallback can land the mount on a different one
+        //than requested), a folder, or an SMB share's network path. A provider that cannot mount on this machine (an SMB
+        //share on a Windows that can't connect to its port) says where other machines find it.
+        private static string ReportMounted(IVFS vfs)
+        {
+            var mountedAt = vfs.RootFolder.Value.MountPoint;
+            Log.Information(vfs.Provider.MountsLocally
+                ? $"Mounting complete. Mounted to: {mountedAt}"
+                : $"Mounting complete. Served at: {mountedAt} (not mounted on this machine)");
+            return mountedAt;
+        }
+
+        //kept for the life of the process: disposing one stops it listening
+        static readonly List<IDisposable> unmountOnSignals = [];
+
+        //Serve until Enter (or Ctrl+C), then unmount cleanly. Process exit drops a Dokan volume anyway, but only a
+        //clean unmount removes a FOLDER mount point's reparse point (otherwise the folder is left as a dead mount
+        //point until the next mount clears it - gh review F51), and only a clean unmount ends this logon session's
+        //connection to an SMB share (otherwise it is left disconnected, with the drive letter it was given if any,
+        //until the next mount removes it). So the console window being closed, a logoff and a shutdown unmount too:
+        //Windows gives a process a few seconds.
         private static void ServeUntilEnter(IVFS vfs)
         {
             Console.CancelKeyPress += (_, _) => vfs.Unmount();
+            foreach (var signal in new[] { PosixSignal.SIGHUP, PosixSignal.SIGTERM })
+            {
+                try { unmountOnSignals.Add(PosixSignalRegistration.Create(signal, _ => vfs.Unmount())); } catch { }
+            }
 
             Console.WriteLine("Running. Press Enter to exit.");
             if (Console.ReadLine() == null)
@@ -481,52 +553,25 @@ namespace clonezilla_util
         }
 
         //Validates and normalises a user-supplied --mount value before anything is loaded or mounted (gh review
-        //F51). A drive letter written L, L:, L:\ or L:/ becomes "L:\" (a bare "L:" used to get past the live-volume
-        //probe, mount, then poll a relative path for 30 s before failing). Anything else is a folder mount point,
-        //which Dokan requires to be an existing, empty folder on NTFS - checked here so a bad one fails at once
-        //with the reason. Null (auto-select a letter at mount time) passes through.
-        private static bool TryResolveMountPoint(string? requested, out string? mountPoint, out string error)
+        //F51). A drive letter, which every provider mounts at, written L, L:, L:\ or L:/ becomes "L:\". Anything else
+        //is for the provider to take or refuse: Dokan mounts on an existing, empty folder on NTFS; an SMB share only
+        //at a letter. Null (the provider's default, decided at mount time) passes through.
+        private static bool TryResolveMountPoint(string? requested, IMountProvider provider, out string? mountPoint, out string error)
         {
             mountPoint = null;
             error = "";
             if (requested == null) return true;
 
-            var trimmed = requested.Trim();
-            if (trimmed.Length is >= 1 and <= 3
-                && char.IsAsciiLetter(trimmed[0])
-                && (trimmed.Length < 2 || trimmed[1] == ':')
-                && (trimmed.Length < 3 || trimmed[2] is '\\' or '/'))
+            if (MountPoints.TryParseDriveLetter(requested, out var letter))
             {
-                mountPoint = $"{char.ToUpperInvariant(trimmed[0])}:\\";
+                mountPoint = letter;
                 return true;
             }
 
-            const string expected = @"A mount point must be a drive letter (e.g. L:\) or an existing, empty folder on an NTFS volume.";
-            try
-            {
-                var folder = Path.TrimEndingDirectorySeparator(Path.GetFullPath(trimmed));
+            if (!provider.TryResolveMountPoint(requested, out var resolved, out error)) return false;
 
-                //A DEAD mount point (left by a run that was killed before it could unmount) is accepted: the mount
-                //clears it back to the empty folder it was. A live mount point or a link is refused.
-                var deadMountPoint = libDokan.Utility.IsDeadVolumeMountPoint(folder);
-
-                if (!Directory.Exists(folder))
-                    error = $"The mount point folder '{folder}' does not exist. {expected}";
-                else if (!deadMountPoint && File.GetAttributes(folder).HasFlag(FileAttributes.ReparsePoint))
-                    error = $"The mount point folder '{folder}' is already a mount point or link. {expected}";
-                else if (!deadMountPoint && Directory.EnumerateFileSystemEntries(folder).Any())
-                    error = $"The mount point folder '{folder}' is not empty. {expected}";
-                else if (!libCommon.Utility.IsOnNTFS(folder))
-                    error = $"The mount point folder '{folder}' is not on an NTFS volume. {expected}";
-                else
-                    mountPoint = folder;
-            }
-            catch (Exception ex)
-            {
-                error = $"'{requested}' cannot be used as a mount point ({ex.Message}). {expected}";
-            }
-
-            return mountPoint != null;
+            mountPoint = resolved;
+            return true;
         }
 
         private static void ExtractPartitionImage(ExtractPartitionImage extractPartitionImageOptions)

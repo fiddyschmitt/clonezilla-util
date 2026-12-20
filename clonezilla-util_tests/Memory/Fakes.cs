@@ -17,6 +17,7 @@ namespace clonezilla_util_tests.Memory
         public long Avail;
         public long FileCache;
         public long AvailPageFile = long.MaxValue;
+        public long PageFilePagesWritten;   //a 32-bit count in Windows: see WritesToThePagingFile
 
         public FakeSampler(long avail) => Avail = avail;
 
@@ -28,7 +29,12 @@ namespace clonezilla_util_tests.Memory
             LiveNativeAtSample = liveNative,
             Tick = Environment.TickCount64,
             FileCache = Volatile.Read(ref FileCache),
+            PageFilePagesWritten = Volatile.Read(ref PageFilePagesWritten),
         };
+
+        /// <summary>Windows writes this much of programs' memory to the paging file. Its count of pages wraps at 32 bits.</summary>
+        public void WritesToThePagingFile(long bytes) =>
+            PageFilePagesWritten = (PageFilePagesWritten + bytes / Environment.SystemPageSize) & 0xFFFFFFFF;
     }
 
     /// <summary>A minimal governed cache: each slot is just a (size, touchTick) pair. Admits through the

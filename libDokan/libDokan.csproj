@@ -16,6 +16,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\libCommon\libCommon.csproj" />
+    <ProjectReference Include="..\libVFS\libVFS.csproj" />
   </ItemGroup>
 
 </Project>

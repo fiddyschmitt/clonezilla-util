@@ -29,6 +29,13 @@
     <!-- share the exe-under-test path + stray-mount cleanup with the main test project -->
     <Compile Include="..\clonezilla-util_tests\Main.cs" Link="Main.cs" />
     <Compile Include="..\clonezilla-util_tests\GlobalUsings.cs" Link="GlobalUsings.cs" />
+    <!-- every mount test runs once per mount provider, here too -->
+    <Compile Include="..\clonezilla-util_tests\MountProviders.cs" Link="MountProviders.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- MountProviders.cs has it remove what the run's killed SMB mounts left behind -->
+    <ProjectReference Include="..\libSmbMount\libSmbMount.csproj" />
   </ItemGroup>
 
 </Project>

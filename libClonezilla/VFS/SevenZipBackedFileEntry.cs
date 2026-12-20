@@ -1,9 +1,8 @@
 ﻿using lib7Zip;
 using libClonezilla.Extractors;
-using libDokan;
-using libDokan.VFS;
-using libDokan.VFS.Files;
-using libDokan.VFS.Folders;
+using libVFS;
+using libVFS.Files;
+using libVFS.Folders;
 using Serilog;
 using System;
 using System.Collections.Generic;

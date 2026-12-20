@@ -1,8 +1,8 @@
 ﻿using libClonezilla.PartitionContainers;
 using libClonezilla.VFS;
-using libDokan.VFS;
-using libDokan.VFS.Files;
-using libDokan.VFS.Folders;
+using libVFS;
+using libVFS.Files;
+using libVFS.Folders;
 using System;
 using System.Collections.Generic;
 using System.Linq;

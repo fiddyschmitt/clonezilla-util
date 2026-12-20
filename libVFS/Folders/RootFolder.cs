@@ -1,11 +1,12 @@
-﻿using libDokan.VFS.Files;
+﻿using libCommon;
+using libVFS.Files;
 using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
 
-namespace libDokan.VFS.Folders
+namespace libVFS.Folders
 {
     public class RootFolder : Folder
     {
@@ -14,9 +15,44 @@ namespace libDokan.VFS.Folders
             MountPoint = mountPoint;
         }
 
-        public string MountPoint { get; }
+        /// <summary>Where the tree is served: a drive letter ("L:\"), a folder, or a share's UNC path. Set again once
+        /// mounted, when the mount landed somewhere other than where it was asked for.</summary>
+        public string MountPoint { get; set; }
 
-        //The entry at `path` (Dokan's "\folder\file" form), or null. The last component may be a folder or a file; every
+        long? totalFileBytes;
+        long totalFileBytesTick;
+        readonly object totalFileBytesLock = new();
+
+        /// <summary>
+        /// The total length of the files served, from which a mount provider answers how big the volume is. Walking the
+        /// whole tree is expensive and a volume is asked for its size often, so the sum is kept for ten seconds.
+        /// </summary>
+        public long GetTotalFileBytes()
+        {
+            lock (totalFileBytesLock)
+            {
+                var now = Environment.TickCount64;
+                if (totalFileBytes == null || now - totalFileBytesTick > 10_000)
+                {
+                    long sum = 0;
+                    _ = new Folder[] { this }
+                        .Recurse(folder =>
+                        {
+                            var children = folder.Children.ToList();
+                            sum += children.OfType<FileEntry>().Sum(file => file.Length);
+                            return children.OfType<Folder>().ToList();
+                        })
+                        .ToList();
+
+                    totalFileBytes = sum;
+                    totalFileBytesTick = now;
+                }
+
+                return totalFileBytes.Value;
+            }
+        }
+
+        //The entry at `path` (the "\folder\file" form a mount provider turns its clients' paths into), or null. The last component may be a folder or a file; every
         //earlier one must be a folder. (A requesting-PID parameter, read only by commented-out restriction code, and a
         //create-missing-folders mode, used only by a commented-out method, were removed as dead code.)
         //

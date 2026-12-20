@@ -914,6 +914,141 @@ copy, but it trends toward memory exhaustion and a few fragmented files are path
   18 GB it made 11 k+ misses at ~80 MB/s, where 09-27 (14.7 GB cache) made 21.9 k at ~360 MB/s with its image
   evidently still in standby. The headroom change did not bind in any leg (commit did); this is the (A′)
   decode-cache vs file-cache trade-off, unchanged.
+  **Reopened 2026-12-15, fixed 2026-12-17 (uncommitted at the time of writing):** the golden bzip2 leg started
+  with 32.5 GB of resident file cache (not the suite's: its MEM lines show under 1 GB throughout; whose, not
+  found) and 4.8 GB free. Loading took free memory to 1.7 GB, and the cache sat at its 1 GiB floor for 12 min,
+  `MEM shrink` every 2 s, until a scratch process pushed the file cache out (mapped sparse file, no commit:
+  28.6 -> 2.9 GB in 24 s) and it grew at once. Cause: "free memory may dip to half the reserve, and that dip
+  makes Windows let go" assumed Windows trims its cache at 4-5 GB free. That was Windows keeping up with a
+  process allocating 1 GB/s. Left alone it trims only at about 1 GB free (64 GB box), so with free memory
+  between 1 GB and half the reserve (2.56 GB) each waits for the other. Rebuilt 2026-12-16 (how: random 1 MiB
+  reads across a 2 TB sparse image, files held open - reads in order, or dense within 2 GB, go to standby and
+  don't stay resident; 25-30 GB in two minutes): the 12-14 exe stuck at a 4.5 GB cache, evicting 2-3 GB per
+  30 s, beside 23.4 GB of idle file cache and 8.5 GB of commit. Fix (`MemoryGovernor.AdjustFreeFloor`): the
+  floor of free memory goes down an eighth of the reserve at a time, to an eighth at the lowest, while free
+  memory is at the floor, the file cache isn't shrinking and there are two steps' worth, and at least 1 GiB, to
+  gain; it goes back
+  (and waits 10 min, x3 per failure) if under half of what Windows had to find came out of the file cache, or
+  if the file cache gives under a quarter step in two minutes at the lowest floor; otherwise it stays down until
+  the reserve's worth is free again.
+  Same case with the fix: floor 2.56 -> 1.92 -> 1.28 -> 0.65 GB in 22 s, cache 3.75 -> 7.6 GB in 67 s and 8 GB a
+  minute later (commit-bound from there, with the small commit sheds every such run has), file cache
+  -3.3 GB in those 67 s. Two faults found by the live runs and not by the unit
+  tests: putting the floor back when nothing more was to gain shed what had just been taken, freed commit and
+  began again (five rounds of 0.5-1.6 GB); and judging each 0.64 GB taken tripped on one Windows trim pass
+  (now judged per 1.28 GB). Cost: about 1 GB free while the caches grow, a level at which Windows trims
+  programs' working sets too (how much it took from them was not measured). The 1 GiB condition was added
+  after the last standalone live run (on a 64 GB box two steps are 1.28 GB, so it changes nothing there). Suite,
+  2026-12-17 00:11: **485/485 in 92 min** - a regression check only: the floor never moved (file cache at most
+  0.6 GB, free memory never under 19 GB, all 23 sheds commit-driven).
+  **Induced beside the golden quartet, 2026-12-17/18.** A golden run alone never meets the case: in three weeks
+  of exe logs the file cache was over the reserve on 11-30 (it appeared mid-run; not our images), on 12-15 (there
+  before the run) and in the rebuilt runs, and it stayed at 2.4-3.2 GB through the eight legs of 12-16 (the exe
+  opens its images without the random-access flag, and each leg is a new process). So each Dokan leg was started
+  beside a scratch process that had read 32-37 GB into the file cache as above and held it, 4.7 GB left free.
+  Run 1 (21:46; exe of 12-17 00:11): all four passed, the floor was down within 40 s of every mount and the cache
+  reached the 14-15 GB commit allows (clean 12-16: 13-14) - but with a third fault. "Five ticks at the lowest
+  floor with under a quarter step of file cache given in each" ended the lowering four times in three legs
+  while it was working: Windows gave 50-110 MB every 5 s or so, 0.3 GB/min at its slowest. Each time the caches
+  shed 1.8 GB and waited 10 min, so 12 GB of cache took 23, 24, 4 and 13 min (bzip2, gz, xz, zst). Now judged
+  over two minutes (the smallest two minutes in run 1 gave 594 MB; a quarter step is 160 MB). Run 2 (03:32;
+  corrected exe; the holder's files no longer included the gz leg's own image): all four passed, no lowering
+  given up, 12 GB after 11, 7, 4 and 4 min. Leg times, clean 12-16 / run 1 / run 2: bzip2 42:02 (12 min of it
+  starved) / 41:56 / 40:03; gz 24:52 / 42:09 / 33:36; xz 45:27 / 62 / 64 min; zst 28:37 / 180 / 192 min.
+  **What the fix does not cure:** the legs stay slower than clean, zst six times. zst did the same work as clean
+  (21.5k and 23.9k misses, cache 14.5 GB), but the 15-16 GB of the holder's file cache that stays resident (the
+  caches are commit-bound and ask for no more; Windows trims nothing with 4 GB available) leaves the standby
+  list at 4 GB against 14 clean, and the 18.9 GB compressed image comes off E: - measured in run 2: 35 MB/s at
+  13 ms a read, queue 1.1, the exe on half a core, no page-outs, ws = private; 7,468 and 7,608 SLOWREADs. For
+  scale, 11-30 (natural, unfixed): xz 222, zst 175 min. Measured on this one machine only. Suite on the final
+  code, 2026-12-18 09:17: **486/486 in 143 min** (92 the night before; every chunk slower alike, the unit and
+  list chunks included, on a machine in daytime use). Again a regression check only: the floor never moved.
+  **Compressed input read a span at a time, 2026-12-18/19 (`ReadAheadStream`; uncommitted at the time of
+  writing).** Why zst stayed slow beside a held file cache: the seekable decoders pull compressed input through
+  one locked source in small pieces (zstd 512 KiB, xz 1 MiB, gzip 128 KiB), so with 16 readers the
+  pieces reach E: (a hard disk) in turn and nearly each one pays a seek. A scratch program reading the zst
+  image's 13 MiB spans, 16 in progress and taken in turn: 1.9 spans/s in 512 KiB pieces, 3.2 in 1 MiB, 5.6 in
+  4 MiB, 7.5 in 8 MiB, 9.3 whole. So the compressed stream is wrapped (zstd, gzip, xz; bzip2 reads whole blocks
+  already): told the index points' compressed offsets, a read it can't serve fetches to the next point and one
+  piece beyond in one request (16 MiB at most) into a pooled array, kept until the reader reaches the span's
+  end, 5 s idle, or 24 newer ones. No package release.
+  Run 3 (12-18 20:06, induced as runs 1-2; exe = `4f9e094` + the wrapper): all four passed. zst **1 h 54 min
+  (run 2: 3 h 11)** with half as many misses again (35.5k / 23.9k: others' commit was 2.7 GB higher, cache
+  10-11.6 GB against 14.5): 0.19 s of the leg per miss against 0.48, E: 91 MB/s against 36, SLOWREADs 465
+  against 7,608. gz and xz came out slower than run 2 (39:49 / 33:43, 77 / 64 min), so each was run both ways
+  in one night (12-19 01:06-06:41; two builds of one tree, one of them telling the wrapper no span starts, so
+  every read goes straight through; induced as before):
+
+  | leg | read-ahead | time | misses | cache max | others' commit | per miss | E: MB/s | SLOWREADs |
+  |---|---|---|---|---|---|---|---|---|
+  | gz | off | 58:39 | 45.5k | 10.1 GB | 46-48 GB | 77.5 ms | 22.7 | 117 |
+  | gz | on | 43:51 | 36.3k | 11.5 GB | 45.1 GB | 72.7 ms | 26.2 | 76 |
+  | xz | off | 1 h 57 | 33.1k | 11.4 GB | 45.3 GB | 214 ms | 28.3 | 513 |
+  | xz | on | 1 h 43 | 34.3k | 10.9 GB | 45.2 GB | 181 ms | 34.4 | 378 |
+
+  The xz pair is the like-for-like one: 12% off the leg, 15% off each miss. The gz pair's 25% is mostly its
+  smaller cache in the "off" leg; per miss it is 6%. Per miss, gz's 17 reads became 1.75 fetches (2.1 MiB
+  either way) and xz's 7 reads one fetch (7.3 MiB, 7.7 with the piece beyond). So run 3's slower gz and xz
+  were the machine, not the wrapper: a VM that is not ours (wireshark-ci) ran on 5-8 of the 12 cores from run 3
+  on, total CPU 97-100% in every leg against 49-59% in run 2, and the cache was 3 GB smaller. For the same
+  reason tonight's times don't compare with runs 1-3.
+  zst on the kept build straight after (06:43): passed in 2 h 38 min with 51.3k misses. For two hours 0.21 s
+  a miss as in run 3 (33.6k misses, cache 7-11 GB, E: 83-100 MB/s). Then other programs: from 08:47 Windows
+  took 4 GB off the exe's working set with 4.4 GB available and the floor not lowered (it wrote them out at
+  09:01), and at 09:07 something committed 9 GB for ten minutes, which the governor answered as it should
+  (cache shed to its 1 GiB floor, the "Memory is short" warning, 10 GB again by 09:19) at the cost of 12.4k
+  misses in the last 22 min. Which program, not recorded (Chrome got busy at that minute).
+  bzip2 (not wrapped) closed the night at 09:25: passed in 1 h 8 min (run 3: 42) with the same 174k misses,
+  on a machine at 94-98% CPU. Others' commit had fallen to 39-44 GB, so for once free memory and not commit
+  bound the cache for a whole leg: the floor was down for 48 of its 69 min, free memory mostly under 1 GB,
+  10-12 pages a second to the paging file, the paging check silent as it should be, cache 10.7 GB after
+  15 min and 17 GB at the end. The two-minute rule ended the lowering twice (09:46, 10:10: the file cache had
+  given 115 and 77 MB in two minutes; a quarter step is 160). Each time the caches shed (2.4 and 3.9 GB) and
+  the next try ten minutes later got more out of Windows (4.4 GB in 14 min, then 1.9 in 14). Left as it is:
+  the rule did what it says, at the cost of those sheds; whether to stay down while nothing is being paged
+  out, now that paging is seen directly, is open.
+  Found on the way, not changed: a zst miss reads about 23 MiB of compressed input with and without the
+  wrapper, not 13, because ZstdSeekable's index points are 64 MiB of output apart and the cache asks for 32 MiB
+  halves, so a miss on a second half decodes the first again (closer points would double the index; keeping
+  the first half when the second is asked for is the other way).
+  **The free floor's "trimming programs" verdict replaced by the paging file's write count, 2026-12-18/19
+  (uncommitted at the time of writing).** Run 3's zst leg ended a lowering that was working, 43 s into the
+  leg: with compressed input arriving a span at a time the caches grew 2 GB in the 19 s after the floor
+  reached its lowest, out of memory the mount had just freed and Windows' modified list as much as out of the
+  file cache (0.4 GB by then), and "under half out of the file cache" read that as programs being trimmed. The
+  caches shed 1.5 GB and the floor stayed up ten minutes (commit-bound by then, so it cost nothing that time).
+  Now both halves are seen, not inferred: the lowering ends if, within one minute with the floor down, the
+  caches take an eighth of the reserve and Windows writes as much to the paging file
+  (`SYSTEM_PERFORMANCE_INFORMATION.DirtyPagesWriteCount`, the count "Pages Output/sec" is the rate of: equal to
+  that counter's raw value to the page on this box). Why the caches must be growing too: in run 3's gz leg
+  Windows wrote 1.8 GB to the paging file in 90 s a quarter of an hour after the floor went down, with the
+  caches at what commit allowed - its modified list (3 GB since the mount's first seconds) being written at
+  last, not memory being found for us; the write count alone would have ended that lowering for nothing.
+  All six legs of 12-19 ran with this check: the floor was down within 70 s of each leg's start, and the check
+  ended no lowering (0-12 pages a second written to the paging file on average; 80 in the zst leg, from the
+  09:01 write-out, when the floor was not lowered). Not shown live: the check firing on paging that is real
+  (unit tests only; a scratch process that emptied its own 3 GiB working set got nothing written in 7 min
+  with 37 GB free).
+  Suite on both changes, 2026-12-19 10:37: **500/500 in 102 min** (14 new unit tests: 12 for the wrapper, 2
+  for the check), the only error lines in the exe's logs those of the argument tests.
+  Golden, Dokan quartet, on both changes with no file cache held beside it, 2026-12-19 21:42 (VM idle,
+  others' commit 38-40 GB): **4/4 in 1.99 h** - bzip2 37:20, gz 22:37, xz 33:41, zst 25:28; no error lines,
+  the free floor never moved, nothing written to the paging file. The decode cache was commit-bound at
+  17-18.5 GB, between 12-05's and 12-16's, and so were the misses and the times:
+
+   | run | cache max | gz | xz | zst |
+   |---|---|---|---|---|
+   | 12-05 | 30-33 GB | 23:56, 11.5k misses | 26:01, 3.1k | 24:41, 1.8k |
+   | 12-19, read-ahead | 17-18.5 GB | 22:37, 19.0k | 33:41, 12.9k | 25:28, 15.6k |
+   | 12-16 | 13-14 GB | 24:52, 27.4k | 45:27, 24.1k | 28:37, 26.2k |
+
+  A straight line through the two earlier runs gives 24:22, 35:07 and 26:55 at this run's misses, so each
+  wrapped leg came in 4-7% under it: no cost from the extra copy, and two runs are too few to call it a gain.
+  Each leg starts with its image cold and Windows kept about 13 GB of it standing by, so the disk still
+  supplied a tenth of zst's compressed bytes (28,436 fetches, 381.6 GiB, 25 MiB a miss - the half
+  re-decode), a quarter of xz's and two thirds of gz's. Slow-read lines: zst 37 (138 on 12-05, 153 on
+  12-16), xz 88 (6, 137), gz 10 (3, 9). bzip2, not wrapped: 161.8k misses against 12-05's 139.7k (34:45).
+  The SMB quartet has not been run on this code (last 12-16).
   First data point after the move (golden, 2026-09-26): xz 26.4 and zst 24.1 min, the fastest on record.
   Second (golden, 2026-09-27): xz 41.7, zst 31.5 - confounded again, the other way. The move left C:\pagefile.sys
   at 2 GB initial (20 GB max), so the commit limit is RAM + 2 GB = 65.9 GB, and the governor's avail is

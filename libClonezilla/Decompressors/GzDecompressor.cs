@@ -6,6 +6,7 @@ using Serilog;
 using System;
 using System.IO;
 using System.IO.Compression;
+using System.Linq;
 
 namespace libClonezilla.Decompressors
 {
@@ -43,12 +44,14 @@ namespace libClonezilla.Decompressors
                     return null;
                 }
 
-                var stream = new GzipIndexedStream(CompressedStream, index, leaveOpen: true);
+                //the decoder asks for its input 128 KB at a time; fetch each span whole (ReadAheadStream has the measurements)
+                var readAhead = new ReadAheadStream(CompressedStream, index.Points.Select(point => point.CompressedOffset), Path.GetFileName(indexFilename));
+                var stream = new GzipIndexedStream(readAhead, index, leaveOpen: true);
                 return new SeekableGzipStream(stream, start =>
                 {
                     var r = stream.GetRecommendation(start);
                     return (r.Start, r.End);
-                }, stream.CreateView);
+                }, stream.CreateView, readAhead);
             }
             catch (Exception ex)
             {

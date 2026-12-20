@@ -29,8 +29,8 @@ mkdir -p "$OUT"
 O="$OUT/suite-summary.txt"
 cd "$REPO"
 
-# name|hang|filter  - ordered fast-first so problems surface early; bleed-stress last (~55 min,
-# 4 codecs x kill-bursts + DOP-24 verify)
+# name|hang|filter  - ordered fast-first so problems surface early; bleed-stress last (~55 min per
+# mount provider, 4 codecs x kill-bursts + DOP-24 verify)
 #
 # hang = the chunk's --blame-hang-timeout: if any ONE test runs longer, the test host (and the exe under
 # it) is killed and the chunk reports "Test Run Aborted", so a hung exe can no longer stall the detached
@@ -38,16 +38,40 @@ cd "$REPO"
 # (2026-09-23 cold run: mount-small's Partclone.dd 90 min, list-large's gz drive image 50 min), and above
 # any [Timeout] in the chunk so a test's own timeout + [TestCleanup] gets the first chance to clean up
 # (list-small 90m > the bzip2 self-heal test's 60; extract 150m > the per-codec and ext4 extracts' 120).
+#
+# Every test that mounts runs once per mount provider (clonezilla-util_tests/MountProviders.cs): its class
+# Xyz is run by the classes Xyz_Dokan and Xyz_Smb. So a chunk of mount tests is run twice: as <name> through
+# Dokan, then as <name>-smb through the SMB server. mount_filter builds the filter for one of them from the
+# chunk's classes. (The few mount tests in the unit and list-small chunks run for both providers there.)
+mount_filter() {   # mount_filter <Dokan|Smb> <class>...
+  local provider="$1" filter="" class
+  shift
+  for class in "$@"; do
+    filter="${filter:+$filter|}FullyQualifiedName~${class}_${provider}"
+  done
+  echo "$filter"
+}
+MOUNT_SMALL="Mount.AsFiles.SmallPartitionImages Mount.AsFiles.SmallClonezillaPartitions Mount.AsFiles.Misc Mount.AsFiles.Ext4 Mount.AsFiles.UbuntuFileSystems Mount.AsFiles.Partclone Mount.AsFiles.SearchPatterns"
+MOUNT_LUKS="Mount.AsFiles.LuksClonezillaImages Mount.AsFiles.LuksParcloneImages"
+IMAGE_FILES="Mount.AsImageFiles.ImageFileTests"
+MOUNT_LARGE="Mount.AsFiles.LargeClonezillaImages Mount.AsFiles.LargeDriveImages"
+BLEED_STRESS="Mount.AsFiles.ConcurrentBleedStress"
+
 CHUNKS=(
-  "unit|60m|FullyQualifiedName~PartcloneContentMapTests|FullyQualifiedName~SparseTests|FullyQualifiedName~clonezilla_util_tests.Memory.|FullyQualifiedName~clonezilla_util_tests.Ntfs.|FullyQualifiedName~clonezilla_util_tests.VirtualDisks."
+  "unit|60m|FullyQualifiedName~PartcloneContentMapTests|FullyQualifiedName~SparseTests|FullyQualifiedName~clonezilla_util_tests.Memory.|FullyQualifiedName~clonezilla_util_tests.Ntfs.|FullyQualifiedName~clonezilla_util_tests.VirtualDisks.|FullyQualifiedName~clonezilla_util_tests.Smb."
   "list-small|90m|FullyQualifiedName~ListContents.SmallPartitionImages|FullyQualifiedName~ListContents.SmallClonezillaPartitions|FullyQualifiedName~ListContents.Partclone|FullyQualifiedName~ListContents.OutputFormat|FullyQualifiedName~clonezilla_util_tests.Cache.|FullyQualifiedName~clonezilla_util_tests.ErrorExits."
-  "mount-small|300m|FullyQualifiedName~Mount.AsFiles.SmallPartitionImages|FullyQualifiedName~Mount.AsFiles.SmallClonezillaPartitions|FullyQualifiedName~Mount.AsFiles.Misc|FullyQualifiedName~Mount.AsFiles.Ext4|FullyQualifiedName~Mount.AsFiles.UbuntuFileSystems|FullyQualifiedName~Mount.AsFiles.Partclone|FullyQualifiedName~Mount.AsFiles.SearchPatterns"
-  "mount-luks|60m|FullyQualifiedName~Mount.AsFiles.LuksClonezillaImages|FullyQualifiedName~Mount.AsFiles.LuksParcloneImages"
-  "image-files|60m|FullyQualifiedName~Mount.AsImageFiles.ImageFileTests"
-  "mount-large|60m|FullyQualifiedName~Mount.AsFiles.LargeClonezillaImages|FullyQualifiedName~Mount.AsFiles.LargeDriveImages"
+  "mount-small|300m|$(mount_filter Dokan $MOUNT_SMALL)"
+  "mount-small-smb|300m|$(mount_filter Smb $MOUNT_SMALL)|FullyQualifiedName~clonezilla_util_tests.Mount.Smb."
+  "mount-luks|60m|$(mount_filter Dokan $MOUNT_LUKS)"
+  "mount-luks-smb|60m|$(mount_filter Smb $MOUNT_LUKS)"
+  "image-files|60m|$(mount_filter Dokan $IMAGE_FILES)"
+  "image-files-smb|60m|$(mount_filter Smb $IMAGE_FILES)"
+  "mount-large|60m|$(mount_filter Dokan $MOUNT_LARGE)"
+  "mount-large-smb|60m|$(mount_filter Smb $MOUNT_LARGE)"
   "list-large|300m|FullyQualifiedName~ListContents.LargeClonezillaPartitions|FullyQualifiedName~ListContents.LargeDriveImages|FullyQualifiedName~ListContents.OtherFormats"
   "extract|150m|FullyQualifiedName~clonezilla_util_tests.Extract.|FullyQualifiedName~clonezilla_util_tests.Synthetic."
-  "bleed-stress|200m|FullyQualifiedName~Mount.AsFiles.ConcurrentBleedStress"
+  "bleed-stress|200m|$(mount_filter Dokan $BLEED_STRESS)"
+  "bleed-stress-smb|200m|$(mount_filter Smb $BLEED_STRESS)"
 )
 
 rm -f "$OUT"/chunk-*.txt "$OUT"/suite-done.txt
@@ -100,7 +124,7 @@ bash "$KT" testhost > /dev/null 2>&1
     p=$(grep -oP '^\s+Passed: \K\d+' "$o" 2>/dev/null | tail -1)
     f=$(grep -oP '^\s+Failed: \K\d+' "$o" 2>/dev/null | tail -1)
     a=$(grep -c "Test Run Aborted" "$o" 2>/dev/null)
-    printf "  %-12s total=%-3s passed=%-3s failed=%-3s%s\n" "$name" "${t:-?}" "${p:-0}" "${f:-0}" "$([ "${a:-0}" -gt 0 ] && echo '   [ABORTED]')"
+    printf "  %-16s total=%-3s passed=%-3s failed=%-3s%s\n" "$name" "${t:-?}" "${p:-0}" "${f:-0}" "$([ "${a:-0}" -gt 0 ] && echo '   [ABORTED]')"
   done
   echo "SUITE-COMPLETE $(date)"
 } >> "$O"

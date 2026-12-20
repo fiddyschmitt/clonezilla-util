@@ -14,7 +14,7 @@ namespace libClonezilla.Decompressors
     /// CachingStream falls back to ~1 MB segments and every cold segment would pay a resume plus
     /// up-to-a-span of decode-and-discard - a 30-60x decode amplification on cold scans.
     /// </summary>
-    public class SeekableZstdStream(ZstdIndexedStream inner, ZstdIndex index) : Stream, IReadSuggestor, IPositionalReader
+    public class SeekableZstdStream(ZstdIndexedStream inner, ZstdIndex index, IDisposable? owned = null) : Stream, IReadSuggestor, IPositionalReader
     {
         const long RecommendationSubSpanBytes = 32L * 1024 * 1024;
 
@@ -93,6 +93,7 @@ namespace libClonezilla.Decompressors
             {
                 inner.Dispose();
                 index.Dispose();
+                owned?.Dispose();   //the read-ahead layer between the decoder and the compressed file
             }
             base.Dispose(disposing);
         }

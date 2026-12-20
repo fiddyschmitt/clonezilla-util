@@ -76,6 +76,31 @@ and `Dismount-DiskImage -ImagePath L:\sda3.vhdx` detaches it when you're done. A
 
 # Advanced features
 
+## Mount without Dokan, over SMB
+
+Add `--provider smb` to `mount` or `mount-as-image-files`:
+
+`clonezilla-util.exe mount --input <clonezilla folder> --provider smb`
+
+clonezilla-util then serves the files itself, as a read-only SMB share. No driver is needed, and no drive letter is used: the files are at the share's network path, which is shown once it is mounted (for example `\\127.83.201.17\clonezilla-util`) and opened in Explorer.
+
+To have a drive letter as well, ask for one: `--mount L:\`.
+
+It needs Windows 11 24H2 or later (or Windows Server 2025). Windows keeps the standard SMB port for its own file sharing, so the share is served on another port, and earlier versions of Windows can't connect to one (`net use /TCPPORT`). When it starts, clonezilla-util says which kind of Windows it found: in green when this machine can open the share, in red when it can't. In that case, use Dokan.
+
+By default only this machine can connect: each mount listens on a loopback address of its own (`127.x.y.z`, picked at random). `--smb-bind` takes another address, with or without a port. `--smb-bind 0.0.0.0:1445` serves other machines too, and clonezilla-util then prints the share's user name and password (made up for each run) and how to connect from Windows, Linux and macOS.
+
+What differs from a Dokan mount:
+
+- The files are at a network path (or on a network drive, with `--mount L:\`), not on a local drive or folder.
+- An alternate data stream opens by name (`file.txt:streamname`), but `dir /r` doesn't list a file's streams.
+- A search with a `.` before a wildcard, such as `dir name.*` or `dir name.???`, finds nothing. `dir name*` and `dir *.txt` work.
+- A BitLocker partition's `.vhdx` can't be attached: an elevated PowerShell can't open the share.
+- If clonezilla-util is killed instead of closed, `net use` keeps listing the share as disconnected. The next mount removes that entry.
+
+<br />
+<br />
+
 ## Mount raw images
 
 Run the following command:

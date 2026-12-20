@@ -35,7 +35,7 @@ namespace libClonezilla.Decompressors
     /// own position, shared compressed source behind a gate, per-resume decoder, thread-safe lazy
     /// window loads). Mirrors <see cref="SeekableZstdStream"/>.
     /// </summary>
-    public class SeekableXzStream(Stream inner, Func<long, (long Start, long End)> spanOf, Func<Stream> createView) : Stream, IReadSuggestor, IPositionalReader
+    public class SeekableXzStream(Stream inner, Func<long, (long Start, long End)> spanOf, Func<Stream> createView, IDisposable? owned = null) : Stream, IReadSuggestor, IPositionalReader
     {
         const long RecommendationSubSpanBytes = 32L * 1024 * 1024;
 
@@ -94,7 +94,11 @@ namespace libClonezilla.Decompressors
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing) inner.Dispose();
+            if (disposing)
+            {
+                inner.Dispose();
+                owned?.Dispose();   //the read-ahead layer between the decoder and the compressed file
+            }
             base.Dispose(disposing);
         }
     }

@@ -29,5 +29,9 @@ namespace clonezilla_util_tests
                     p.WaitForExit();
                 });
         }
+
+        //the tests kill each mount; what the last SMB one left (a connection to a server that is gone) would stay behind
+        [AssemblyCleanup]
+        public static void AssemblyCleanup() => MountProviders.RemoveWhatKilledSmbMountsLeft();
     }
 }

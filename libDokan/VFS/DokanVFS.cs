@@ -1,23 +1,22 @@
 using DokanNet;
-using libCommon;
-using libCommon.Streams;
 using libDokan.VFS;
-using libDokan.VFS.Files;
-using libDokan.VFS.Folders;
+using libVFS;
+using libVFS.Files;
+using libVFS.Folders;
+using libVFS.Serving;
 using Serilog;
 using Serilog.Events;
-using System.Collections.Concurrent;
-using System.Diagnostics;
 using System.Globalization;
-using System.Runtime.InteropServices;
 using System.Security.AccessControl;
-using System.Threading;
 using static DokanNet.FormatProviders;
-using static libDokan.VFS.Folders.Folder;
 using FileAccess = DokanNet.FileAccess;
 
 namespace libDokan
 {
+    /// <summary>
+    /// Serves a virtual file system's tree (libVFS) through Dokan: each callback of the driver is answered from the
+    /// tree, and a client's handle reads through a <see cref="FileHandle"/>. Nothing here knows what the tree holds.
+    /// </summary>
     public class DokanVFS(string volumeLabel, RootFolder root) : IDokanOperations
     {
         readonly RootFolder Root = root;
@@ -98,6 +97,17 @@ namespace libDokan
             }
             return remaining.TrimStart('\\').IsEmpty;   //both reached the root together
         }
+
+        //An entry as Dokan reports one: the tree's own facts (libVFS), in Dokan's structure
+        public static FileInformation ToFileInformation(FileSystemEntry entry) => new()
+        {
+            FileName = entry.Name,
+            Attributes = entry.Attributes,
+            Length = entry is FileEntry file ? file.Length : 0,
+            CreationTime = entry.Created,
+            LastAccessTime = entry.Accessed,
+            LastWriteTime = entry.Modified,
+        };
 
         const long STATUS_FILE_IS_A_DIRECTORY = 0xC00000BAL;
         const FileOptions FileNonDirectoryFile = (FileOptions)0x40;
@@ -232,11 +242,7 @@ namespace libDokan
                 {
                     if (fileSystemEntry is FileEntry file)
                     {
-                        info.Context = new FileEntryStream()
-                        {
-                            FileEntry = file,
-                            Stream = file.GetStream()
-                        };
+                        info.Context = file.Open();
                         if (ContextForensics.Enabled) ContextForensics.OnAlloc(info, fileName);
                     }
                 }
@@ -275,36 +281,26 @@ namespace libDokan
         //strand a live copy in a concurrent operation.
         static void ReleaseContext(IDokanFileInfo info, string fileName)
         {
-            if (info.Context is FileEntryStream fileEntryStream)
+            if (info.Context is FileHandle handle)
             {
-                if (ContextForensics.Enabled) ContextForensics.OnRelease(info, fileName, fileEntryStream.FileEntry.Name);
+                if (ContextForensics.Enabled) ContextForensics.OnRelease(info, fileName, handle.Entry.Name);
 
                 //Belt-and-braces: if the context names another file (should be impossible now that
                 //nothing frees early), neither dispose nor free it - it may be another open's LIVE
-                //stream, and DokanNet's setter would GCHandle.Free it. Zero-without-free instead;
+                //handle, and DokanNet's setter would GCHandle.Free it. Zero-without-free instead;
                 //ReadFile's by-name path correctly serves any straggler operations.
-                if (!IsEntryAtPath(fileEntryStream.FileEntry, fileName))
+                if (!IsEntryAtPath(handle.Entry, fileName))
                 {
                     Log.Warning($"CloseFile context mismatch: '{fileName}' holds a stream for "
-                              + $"'{fileEntryStream.FileEntry.Name}'. Dropping it without dispose/free.");
+                              + $"'{handle.Entry.Name}'. Dropping it without dispose/free.");
                     DokanRawContext.TryZero(info);
                     return;
                 }
 
-                //only dispose streams the handle owns; shared streams (eg. mounted partition images) live for the lifetime of the VFS
-                if (fileEntryStream.FileEntry.CreatesNewStreamPerCall)
-                {
-                    //ReadLock kept as pure defense: with the release moved to CloseFile, dokany
-                    //guarantees no ReadFile can still be running on this open.
-                    lock (fileEntryStream.ReadLock)
-                    {
-                        try
-                        {
-                            fileEntryStream.Stream.Dispose();
-                        }
-                        catch { }
-                    }
-                }
+                //Disposes only a stream the handle owns; shared streams (eg. mounted partition images) live for the
+                //lifetime of the VFS. With the release moved to CloseFile, dokany guarantees no ReadFile can still be
+                //running on this open (the handle takes its read lock all the same, as pure defence).
+                handle.Dispose();
 
                 info.Context = null;   //safe here, and ONLY here: no in-flight op holds a copy
             }
@@ -338,207 +334,21 @@ namespace libDokan
         }
 
         //Dokan abandons an operation that outlives options.TimeOut (surfacing to the app as 0x800705AA,
-        //and at the threshold it can unmount the volume). A few reads are genuinely slow - a heavily
-        //fragmented file (e.g. a log) scatters its clusters across the partition, so reading it seeks all
-        //over the compressed stream and can take tens of seconds, occasionally minutes. For those, keep the
-        //operation alive by extending its deadline while it runs.
+        //and at the threshold it can unmount the volume). A few reads are genuinely slow, so the shared read
+        //watchdog (libVFS's ReadWatchdog, which says when a read is slow and when the mount is stuck) keeps such
+        //a read alive by extending its Dokan deadline on each of its ticks.
         //
-        //How long is "too long"? A FIXED elapsed cap is wrong: a 3.4 MB bzip2-scattered log can legitimately
-        //need several minutes of continuous decode, so any cap large enough to let it finish is also large
-        //enough to sit uselessly on a real hang. Instead we extend for as long as the mount is *making
-        //decode progress* (CachingStream.DecodeProgress, a global counter bumped once per span decoded) and
-        //stop only after TimeoutWatchdogStuckMs with NO decode anywhere - i.e. the pipeline is genuinely
-        //stuck, not merely slow. A pathological-but-progressing file thus runs to completion (gh #87: it used
-        //to die at the 10-min cap, and the external 7z reading the .img - which has no read-retry - hung),
-        //while a true deadlock still fails within the stuck window.
-        //
-        //A drive-image tree-walk issues millions of tiny fast reads, so we must NOT allocate a Timer per
-        //read (alloc + schedule + dispose, each taking the global timer-queue lock - measured as the single
-        //biggest cost of these reads). Instead ONE free-running timer watches a registry of in-flight reads:
-        //a fast read enters and leaves the registry between ticks and is never touched, paying only a
-        //dictionary insert/remove. The timer only ever extends reads still running at a tick = the slow ones.
-        //Dokan's per-operation timeout. OnDemandVFS creates the mount with options.TimeOut set from this, and the
-        //watchdog extends a slow read by the same amount each tick, so one constant keeps the two in step.
-        public const int OperationTimeoutMs = 20_000;
-        const int TimeoutWatchdogExtensionMs = OperationTimeoutMs;                     //push the deadline out by a full timeout each tick
-        static readonly TimeSpan TimeoutWatchdogInterval = TimeSpan.FromMilliseconds(OperationTimeoutMs / 4);   //tick well inside the timeout
-        //Abandon a slow read only after this long with the whole mount decoding nothing. Env override
-        //(CLONEZILLA_READ_STUCK_SECONDS) for tuning; the default is generous because the cost of over-waiting
-        //is just a stuck op held a little longer, while under-waiting reintroduces gh #87.
-        static readonly long TimeoutWatchdogStuckMs =
-            (long.TryParse(Environment.GetEnvironmentVariable("CLONEZILLA_READ_STUCK_SECONDS"), out var stuckSec) && stuckSec > 0
-                ? stuckSec : 120) * 1000L;
+        //Dokan's per-operation timeout. DokanMountProvider creates the mount with options.TimeOut set from this, and
+        //a slow read is extended by the same amount each tick, so one constant keeps the two in step: the watchdog
+        //ticks four times within it.
+        public const int OperationTimeoutMs = 4 * ReadWatchdog.TickIntervalMs;
 
-        //An in-flight read the watchdog may extend. `Completed` (guarded by lock(this)) closes a
-        //use-after-free: an IDokanFileInfo's native handle is valid ONLY while its ReadFile callback is on
-        //the stack. The read's Dispose runs inside ReadFile (before it returns) and sets Completed under the
-        //lock; the timer takes the same lock and only calls TryResetTimeout when Completed is false - i.e.
-        //while the callback is provably still running. Without this, once the serving path actually runs in
-        //parallel (many slow reads registered at once), a tick racing a completing read calls
-        //DokanResetTimeout on a freed handle and crashes the process with 0xC0000005 (a native access
-        //violation that the try/catch cannot catch).
-        sealed class InFlightRead(IDokanFileInfo info, long startedTick, string fileName, long offset, int length)
+        //A read being served, as the watchdog knows it. The IDokanFileInfo's native handle is valid ONLY while its
+        //ReadFile callback is on the stack: the watchdog calls KeepAlive only while the read is registered, and
+        //ReadFile unregisters it (the `using`) before it returns. See WatchedRead.Completed.
+        sealed class DokanRead(IDokanFileInfo info, string fileName, long offset, int length) : WatchedRead(fileName, offset, length)
         {
-            public readonly IDokanFileInfo Info = info;
-            public readonly long StartedTick = startedTick;
-            public bool Completed;   //guarded by lock(this)
-
-            //identity for the slow-read report (SlowReadReporting): which read is stalling, and where
-            public readonly string FileName = fileName;
-            public readonly long Offset = offset;
-            public readonly int Length = length;
-
-            //adaptive-cap bookkeeping (guarded by lock(this)): the DecodeProgress value we last saw, and the
-            //tick at which it last advanced. While decode is happening the read is "progressing" and we keep
-            //extending; once LastProgressTick is older than TimeoutWatchdogStuckMs the mount is stuck.
-            public long ProgressSnapshot = startedTick;   //placeholder; set to the live counter in StartTimeoutWatchdog
-            public long LastProgressTick = startedTick;
-        }
-
-        static readonly ConcurrentDictionary<long, InFlightRead> InFlightReads = new();
-        static long inFlightReadIdSeq;
-
-        //A Timer callback runs on a pool thread, where an unhandled exception terminates the process. The tick
-        //only extends deadlines and reports, so a failure in it (not just in TryResetTimeout) is logged and
-        //retried on the next tick (gh review F22).
-        static readonly Timer TimeoutWatchdog = new(_ =>
-        {
-            try
-            {
-                WatchdogTick();
-            }
-            catch (Exception ex)
-            {
-                var now = Environment.TickCount64;
-                if (now - lastWatchdogFailureLogTick >= 60_000)
-                {
-                    lastWatchdogFailureLogTick = now;
-                    Log.Warning(ex, "The read watchdog's tick failed; it will run again on the next tick.");
-                }
-            }
-        }, null, TimeoutWatchdogInterval, TimeoutWatchdogInterval);
-
-        static long lastWatchdogFailureLogTick = long.MinValue / 2;
-
-        static void WatchdogTick()
-        {
-            if (InFlightReads.IsEmpty)
-            {
-                SlowReadReporting.OnTick(Environment.TickCount64, 0, 0, null, 0);
-                return;
-            }
-            var now = Environment.TickCount64;
-            //Read the global decode counter ONCE per tick (not per read): "is the mount decoding anything?"
-            //is a whole-pipeline question, and a single snapshot keeps every in-flight read judged against the
-            //same instant.
-            var decodeProgress = Interlocked.Read(ref CachingStream.DecodeProgress);
-            var inFlight = 0;
-            var slow = 0;
-            InFlightRead? slowest = null;
-            long slowestElapsed = 0;
-            foreach (var read in InFlightReads.Values)
-            {
-                var elapsed = now - read.StartedTick;
-                inFlight++;
-                if (elapsed >= SlowReadThresholdMs)
-                {
-                    slow++;
-                    if (elapsed > slowestElapsed) { slowestElapsed = elapsed; slowest = read; }
-                }
-                lock (read)
-                {
-                    if (read.Completed) continue;   //callback has returned; its native handle may be freed
-                    //decode advanced since we last looked -> the mount is making progress; restart this read's
-                    //stuck timer. (Any read benefits from any decode: they share the one serving pipeline.)
-                    if (decodeProgress != read.ProgressSnapshot)
-                    {
-                        read.ProgressSnapshot = decodeProgress;
-                        read.LastProgressTick = now;
-                    }
-                    if (now - read.LastProgressTick > TimeoutWatchdogStuckMs) continue;   //stuck - stop extending so it finally fails
-                    try { read.Info.TryResetTimeout(TimeoutWatchdogExtensionMs); } catch { }
-                }
-            }
-            SlowReadReporting.OnTick(now, inFlight, slow, slowest, slowestElapsed);
-        }
-
-        //--- slow-read reporting -------------------------------------------------------------------
-        //The 2026-08-18 bzip2 golden run lost 191 reads to Dokan timeouts (0x800705AA) in five bursts,
-        //and 188 of them left NO trace in our log: they were slow, not broken. A read that dies of a
-        //timeout throws nothing, so exceptions can never explain a stall. This reports stalls WHILE
-        //THEY HAPPEN, off the existing watchdog tick (zero fast-path cost - the tick already walks the
-        //in-flight registry): a line whenever the number of slow reads changes (and every 30s while a
-        //stall persists) naming the slowest read, plus a line as each slow read completes giving its
-        //total duration. How to read the pattern:
-        //  many reads slow at once, all long          => the serving pipeline stalled, or the box was starved
-        //  one read slow while others flow            => that file is pathological (fragmented / far seeks)
-        //  slow reads that log a completion           => the watchdog kept them alive; the client saw a
-        //                                                slow read, not an error
-        //  a stall with no completions, then timeouts => no decode progress for the stuck window; the mount
-        //                                                deadlocked and the watchdog stopped extending them
-        const long SlowReadThresholdMs = 5_000;
-
-        static class SlowReadReporting
-        {
-            static int lastReportedSlow;
-            static long lastReportTick;
-            const long RepeatIntervalMs = 30_000;   //while a stall persists, re-report at most this often
-
-            public static void OnTick(long now, int inFlight, int slow, InFlightRead? slowest, long slowestElapsed)
-            {
-                //report on any change in the slow count, and periodically while it stays non-zero
-                var changed = slow != lastReportedSlow;
-                var due = slow > 0 && now - lastReportTick >= RepeatIntervalMs;
-                if (!changed && !due) return;
-                lastReportedSlow = slow;
-                lastReportTick = now;
-
-                if (slow == 0)
-                {
-                    Log.Information("SLOWREAD cleared: {InFlight} read(s) in flight, none over {ThresholdSec}s", inFlight, SlowReadThresholdMs / 1000);
-                    return;
-                }
-                Log.Warning("SLOWREAD {Slow} of {InFlight} in-flight read(s) over {ThresholdSec}s; slowest {SlowestSec:N0}s: '{File}' @ {Offset:N0} len {Length:N0}",
-                    slow, inFlight, SlowReadThresholdMs / 1000, slowestElapsed / 1000.0,
-                    slowest?.FileName, slowest?.Offset ?? 0, slowest?.Length ?? 0);
-            }
-
-            //called from WatchdogRegistration.Dispose for reads that ended up slow: how long the read
-            //took to complete. This fires when ReadFile RETURNS, so the read did finish. As long as the mount
-            //kept decoding, the watchdog kept this read's Dokan deadline alive the whole time, so a completion
-            //here - however long - means the client was served rather than timed out.
-            public static void OnSlowReadCompleted(InFlightRead read, long elapsedMs)
-            {
-                Log.Warning("SLOWREAD done after {Sec:N1}s: '{File}' @ {Offset:N0} len {Length:N0}",
-                    elapsedMs / 1000.0, read.FileName, read.Offset, read.Length);
-            }
-        }
-
-        //Registers the current read with the shared watchdog for its duration; Dispose() unregisters it.
-        //The handle is a struct, so `using var` disposes it with no allocation.
-        static WatchdogRegistration StartTimeoutWatchdog(IDokanFileInfo info, string fileName, long offset, int length)
-        {
-            var id = Interlocked.Increment(ref inFlightReadIdSeq);
-            var read = new InFlightRead(info, Environment.TickCount64, fileName, offset, length);
-            read.ProgressSnapshot = Interlocked.Read(ref CachingStream.DecodeProgress);   //baseline: extend only on decode AFTER this
-            InFlightReads[id] = read;
-            return new WatchdogRegistration(id);
-        }
-
-        readonly struct WatchdogRegistration(long id) : IDisposable
-        {
-            public void Dispose()
-            {
-                if (InFlightReads.TryRemove(id, out var read))
-                {
-                    //Mark completed under the same lock the timer uses, so a concurrent tick can't call
-                    //TryResetTimeout on this read once ReadFile returns and the native handle is freed.
-                    lock (read) { read.Completed = true; }
-
-                    var elapsed = Environment.TickCount64 - read.StartedTick;
-                    if (elapsed >= SlowReadThresholdMs) SlowReadReporting.OnSlowReadCompleted(read, elapsed);
-                }
-            }
+            protected override void KeepAlive() => info.TryResetTimeout(OperationTimeoutMs);   //push the deadline out by a full timeout
         }
 
         public NtStatus ReadFile(string fileName, byte[] buffer, out int bytesRead, long offset, IDokanFileInfo info)
@@ -550,7 +360,7 @@ namespace libDokan
             //extend the Dokan deadline if this read runs long (some fragmented files are genuinely slow).
             //Just registers with the shared watchdog (a dictionary insert/remove); a fast read is gone
             //before the next tick, so the common path pays no Timer alloc.
-            using var watchdog = StartTimeoutWatchdog(info, fileName, offset, buffer.Length);
+            using var watchdog = ReadWatchdog.Watch(new DokanRead(info, fileName, offset, buffer.Length));
 
             // A Dokan callback must never throw: an unhandled exception becomes a generic driver failure
             // that surfaces to the calling app as 0x800705AA (ERROR_NO_SYSTEM_RESOURCES). Return a status.
@@ -568,7 +378,7 @@ namespace libDokan
                 {
                     //paging reads have no handle context; FileEntry keeps one reusable stream for them
                     //instead of opening (and disposing) one per page fault
-                    bytesRead = file.ReadForMemoryMap(buffer, offset, buffer.Length);
+                    bytesRead = file.ReadWithoutHandle(buffer, offset, buffer.Length);
                 }
                 else
                 {
@@ -577,7 +387,7 @@ namespace libDokan
             }
             else // normal read
             {
-                if (contextObj is not FileEntryStream stream)
+                if (contextObj is not FileHandle handle)
                 {
                     if (ContextForensics.Enabled) ContextForensics.OnNonStream(info, fileName, contextObj.GetType().FullName ?? "?");
                     return Trace(nameof(ReadFile), fileName, info, DokanResult.Unsuccessful);
@@ -587,16 +397,16 @@ namespace libDokan
                 //FIX (L11, part 2 of 2): refuse to serve a context that belongs to another file.
                 //Part 1 stops a stale context leaking through CreateFile, but it cannot help if the
                 //driver hands back a recycled context WITHOUT a fresh CreateFile - which is exactly
-                //what the diagnostic caught ("same FileEntryStream instance first served A, now
+                //what the diagnostic caught ("same handle instance first served A, now
                 //asked for B"). So the read path itself must not trust the context: verify it names
                 //the file being requested, and if it does not, serve the file by NAME instead.
                 //That turns what was silent cross-file corruption into a correct (marginally
                 //slower) read, which is the right trade in a filesystem.
-                if (!IsEntryAtPath(stream.FileEntry, fileName))
+                if (!IsEntryAtPath(handle.Entry, fileName))
                 {
-                    if (ContextForensics.Enabled) ContextForensics.OnForeignRead(info, fileName, stream.FileEntry.Name);
+                    if (ContextForensics.Enabled) ContextForensics.OnForeignRead(info, fileName, handle.Entry.Name);
                     Log.Warning($"ReadFile context mismatch: '{fileName}' was handed a stream for "
-                              + $"'{stream.FileEntry.Name}'. Serving by name instead.");
+                              + $"'{handle.Entry.Name}'. Serving by name instead.");
 
                     //Self-heal the open: zero this event's copy WITHOUT freeing (the number may be
                     //another open's live handle). When this op completes, dokany writes the 0 back
@@ -607,33 +417,17 @@ namespace libDokan
 
                     if (Root.GetEntryFromPath(fileName) is FileEntry byName)
                     {
-                        bytesRead = byName.ReadForMemoryMap(buffer, offset, buffer.Length);
+                        bytesRead = byName.ReadWithoutHandle(buffer, offset, buffer.Length);
                         return TraceRead(fileName, info, DokanResult.Success, bytesRead, offset);
                     }
                     return Trace(nameof(ReadFile), fileName, info, DokanResult.FileNotFound);
                 }
 
-                int DoRead()
-                {
-                    //Bounded by the file's end, and read EXACTLY that much. This used to call
-                    //ReadAtLeast(buffer, toRead), which reads into the WHOLE buffer, so none of its clamps ever
-                    //applied and a stream longer than its entry would have served bytes past the file's end (gh
-                    //review F12). The 32-bit cap and Array.MaxLength clamp went with it: both were no-ops, the
-                    //buffer is Dokan's and already allocated, and a short read mid-file looks like end-of-file to
-                    //many clients.
-                    var toRead = (int)Math.Clamp(stream.FileEntry.Length - offset, 0, buffer.Length);   //negative past EOF
-                    stream.Stream.Position = offset;
-                    return FileEntry.ReadFully(stream.Stream, buffer, toRead);
-                }
-
-                //A per-handle stream only needs to guard concurrent reads on the SAME handle, so lock the
-                //per-handle wrapper - different handles to the same file then run in parallel. A shared
-                //stream (one per file across every handle) must serialize on the FileEntry instead.
-                var readLock = stream.FileEntry.CreatesNewStreamPerCall ? stream.ReadLock : stream.FileEntry.ReadLock;
-                lock (readLock)
-                {
-                    bytesRead = DoRead();
-                }
+                //Bounded by the file's end, read in full, and serialised as the file's streams need: see
+                //FileHandle.Read, which every mount provider reads through. (It used to call ReadAtLeast(buffer,
+                //toRead), which reads into the WHOLE buffer, so a stream longer than its entry would have served
+                //bytes past the file's end - gh review F12.)
+                bytesRead = handle.Read(offset, buffer, 0, buffer.Length);
             }
             return TraceRead(fileName, info, DokanResult.Success, bytesRead, offset);
             }
@@ -673,7 +467,7 @@ namespace libDokan
                 return Trace(nameof(GetFileInformation), fileName, info, DokanResult.FileNotFound);
             }
 
-            fileInfo = fileSystemEntry.ToFileInformation();
+            fileInfo = ToFileInformation(fileSystemEntry);
 
             return Trace(nameof(GetFileInformation), fileName, info, DokanResult.Success);
         }
@@ -744,45 +538,10 @@ namespace libDokan
             return DokanResult.NotImplemented;
         }
 
-        long? cachedTotalInUse;
-        DateTime cachedTotalInUseTime;
-        readonly object diskFreeSpaceLock = new();
-
         public NtStatus GetDiskFreeSpace(out long freeBytesAvailable, out long totalNumberOfBytes, out long totalNumberOfFreeBytes, IDokanFileInfo info)
         {
-            long totalInUse;
-
-            //walking the whole tree is expensive and this gets called often; memoize briefly
-            lock (diskFreeSpaceLock)
-            {
-                if (cachedTotalInUse == null || (DateTime.Now - cachedTotalInUseTime) > TimeSpan.FromSeconds(10))
-                {
-                    long sum = 0;
-                    _ = new Folder[] { Root }
-                        .Recurse(folder =>
-                        {
-                            var totalFileSizes = folder
-                                                    .Children
-                                                    .OfType<FileEntry>()
-                                                    .Sum(f => f.Length);
-
-                            sum += totalFileSizes;
-
-                            var subfolders = folder
-                                                .Children
-                                                .OfType<Folder>()
-                                                .ToList();
-
-                            return subfolders;
-                        })
-                        .ToList();
-
-                    cachedTotalInUse = sum;
-                    cachedTotalInUseTime = DateTime.Now;
-                }
-
-                totalInUse = cachedTotalInUse.Value;
-            }
+            //this gets called often; the tree keeps the sum for a few seconds
+            var totalInUse = Root.GetTotalFileBytes();
 
             totalNumberOfBytes = totalInUse * 10;
 
@@ -801,7 +560,7 @@ namespace libDokan
             maximumComponentLength = 256;
 
             //note: no CaseSensitiveSearch, because path lookups are case-insensitive. NamedStreams: NTFS alternate data
-            //streams are served as streams (FindStreams; OnDemandVFS mounts with DokanOptions.AltStream).
+            //streams are served as streams (FindStreams; DokanMountProvider mounts with DokanOptions.AltStream).
             features = FileSystemFeatures.CasePreservedNames |
                         FileSystemFeatures.UnicodeOnDisk |
                         FileSystemFeatures.NamedStreams |
@@ -848,10 +607,8 @@ namespace libDokan
         }
 
         /// <summary>
-        /// A file's or folder's streams as NTFS lists them (FindFirstStreamW: dir /r, Get-Item -Stream *): a file's own data
-        /// as "::$DATA", then each alternate data stream as ":name:$DATA". A folder has no data of its own, so it lists only
-        /// its alternate streams, if any. Asked about a stream, it lists the streams of that stream's file. An unlisted
-        /// stream (<see cref="FileSystemEntry.Unlisted"/>) is left out, as Windows leaves it out.
+        /// A file's or folder's streams as NTFS lists them (FindFirstStreamW: dir /r, Get-Item -Stream *); see
+        /// <see cref="FileSystemEntry.ListStreams"/>.
         /// </summary>
         public NtStatus ListStreams(string fileName, out List<(string Name, long Length)> streams)
         {
@@ -859,15 +616,9 @@ namespace libDokan
             try
             {
                 var entry = Root.GetEntryFromPath(fileName);
-                if (entry?.StreamHost is { } host) entry = host;
                 if (entry == null) return DokanResult.FileNotFound;
 
-                if (entry is FileEntry file) streams.Add(("::$DATA", file.Length));
-                foreach (var stream in entry.AlternateStreams)
-                {
-                    if (stream.Unlisted) continue;
-                    streams.Add(($":{stream.Name}:$DATA", stream.Length));
-                }
+                streams = entry.ListStreams();
                 return DokanResult.Success;
             }
             catch (Exception ex)
@@ -899,14 +650,12 @@ namespace libDokan
 
                 result = children
                             .Where(child => child is not UnlistedFolder)
-                            .Select(entry => entry.ToFileInformation())
+                            .Select(ToFileInformation)
                             .ToList();
             }
             else if (fileSystemEntry is FileEntry file)
             {
-                var fileInfo = file.ToFileInformation();
-
-                result.Add(fileInfo);
+                result.Add(ToFileInformation(file));
             }
 
             return result;
@@ -927,16 +676,5 @@ namespace libDokan
                 return Trace(nameof(FindFilesWithPattern), fileName, info, DokanResult.Error);
             }
         }
-    }
-
-
-    public class FileEntryStream
-    {
-        public required FileEntry FileEntry;
-        public required Stream Stream;
-
-        //per-handle lock: serializes concurrent reads on THIS handle's stream, without blocking other
-        //handles to the same file (used when the entry hands out a fresh stream per open handle)
-        public readonly object ReadLock = new();
     }
 }

@@ -1,11 +1,11 @@
-﻿using libDokan.VFS.Folders;
+﻿using libVFS.Folders;
 using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
 
-namespace libDokan.VFS.Files
+namespace libVFS.Files
 {
     public class StreamBackedFileEntry : FileEntry
     {

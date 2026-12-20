@@ -7,7 +7,7 @@ using System.Text;
 using System.Linq;
 using lib7Zip;
 using libClonezilla.PartitionContainers.ImageFiles;
-using libDokan.VFS.Folders;
+using libVFS.Folders;
 using libClonezilla.VFS;
 using Serilog;
 

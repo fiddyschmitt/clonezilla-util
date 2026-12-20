@@ -13,11 +13,11 @@ namespace clonezilla_util_tests.Mount
 {
     public static class TestUtility
     {
+        /// <summary>Mounts with <paramref name="args"/> and checks the content of each expected file, found by its
+        /// path within the mount, wherever the exe says the mount is.</summary>
         public static void ConfirmFilesExist(string exeUnderTest, string args, IEnumerable<FileDetails> expectedFiles, TimeSpan? timeout = null)
         {
-            var mountRoot = expectedFiles.Select(f => Path.GetPathRoot(f.FullPath)).FirstOrDefault(root => !string.IsNullOrEmpty(root));
-
-            WhileMounted(exeUnderTest, args, mountRoot, mount =>
+            WhileMounted(exeUnderTest, args, mount =>
             {
                 //Once the exe reports "Mounting complete" its tree is fully built and every file it
                 //will ever serve is already visible, so an expected file still MISSING after a short
@@ -41,7 +41,8 @@ namespace clonezilla_util_tests.Mount
                     foreach (var expectedFile in expectedFiles)
                     {
                         bool fileIsAsExpected = false;
-                        if (File.Exists(expectedFile.FullPath))
+                        var path = mount.PathTo(expectedFile.RelativePath);
+                        if (File.Exists(path))
                         {
                             // 13/04/2024: 4 mins
                             //var md5 = libCommon.Utility.CalculateMD5(expectedFile.FullPath);
@@ -59,7 +60,7 @@ namespace clonezilla_util_tests.Mount
                             //fs.CopyTo(ms, 10 * 1024 * 1024);
 
                             // 13/04/2024: 40 seconds
-                            using var virtualFile = File.OpenRead(expectedFile.FullPath);
+                            using var virtualFile = File.OpenRead(path);
                             using var tempFile = File.Create(Path.Combine(Path.GetTempPath(), Path.GetRandomFileName()), 4096, FileOptions.DeleteOnClose);
 
                             if (expectedFile.LengthForMd5 == null)
@@ -73,7 +74,7 @@ namespace clonezilla_util_tests.Mount
                             var md5 = Utility.CalculateMD5(tempFile);
 
                             var md5Match = md5.Equals(expectedFile.MD5);
-                            Assert.IsTrue(md5Match, $"MD5 mismatch for {expectedFile.FullPath}: expected {expectedFile.MD5}, computed {md5}");
+                            Assert.IsTrue(md5Match, $"MD5 mismatch for {path}: expected {expectedFile.MD5}, computed {md5}");
 
                             fileIsAsExpected = true;
                         }
@@ -90,7 +91,7 @@ namespace clonezilla_util_tests.Mount
                         break;
                     }
 
-                    var firstMissing = expectedFiles.FirstOrDefault(f => !File.Exists(f.FullPath))?.FullPath;
+                    var firstMissing = expectedFiles.Select(f => mount.PathTo(f.RelativePath)).FirstOrDefault(expected => !File.Exists(expected));
                     if (firstMissing != null && sinceMountComplete.Elapsed > mountExposureGrace)
                     {
                         Assert.Fail($"The exe reported 'Mounting complete' but '{firstMissing}' is still absent after {mountExposureGrace.TotalSeconds:N0}s. "
@@ -106,10 +107,19 @@ namespace clonezilla_util_tests.Mount
             }, timeout);
         }
 
-        /// <summary>The exe while its mount is up: handed to the check a test runs against the live mount. <see cref="Output"/>
+        /// <summary>The exe while its mount is up: handed to the check a test runs against the live mount. <see cref="Root"/>
+        /// is where the exe said the mount is, ending in a backslash: a drive letter's root, a folder, or an SMB share's
+        /// network path; empty when it said the share is served but not mounted on this machine. <see cref="Output"/>
         /// collects every line it writes, stdout and stderr, as they arrive.</summary>
-        public sealed record LiveMount(Process Process, Stopwatch SinceLaunch, TimeSpan MaxWait, ConcurrentQueue<string> Output)
+        public sealed record LiveMount(Process Process, Stopwatch SinceLaunch, TimeSpan MaxWait, ConcurrentQueue<string> Output, string Root)
         {
+            /// <summary>The full path of something in the mount, from its path within it ("sda1" + a backslash + "file.txt").</summary>
+            public string PathTo(string relativePath)
+            {
+                if (Root.Length == 0) Assert.Fail("The exe did not say where the mount is, so nothing in it can be named.");
+                return Root + relativePath;
+            }
+
             /// <summary>Waits for a line containing <paramref name="text"/>; fails the test if none arrives in time.</summary>
             public void WaitForOutput(string text, TimeSpan timeout)
             {
@@ -124,10 +134,14 @@ namespace clonezilla_util_tests.Mount
 
         /// <summary>
         /// Runs a mount verb (<paramref name="args"/>, plus --no-explorer), waits for the exe's own "Mounting complete",
-        /// then runs <paramref name="whileMounted"/> against the live mount. However that ends, the exe is killed and the
-        /// mount at <paramref name="mountRoot"/> waited out, so the next test finds the drive letter free.
+        /// which says where the mount is, then runs <paramref name="whileMounted"/> against the live mount. However
+        /// that ends, the exe is killed. A mount at a drive letter is then waited out, so the next test finds the letter
+        /// free. A mount at an SMB share's network path needs no waiting for: the next one is at another address, and
+        /// removes the connection this one left.
+        /// <paramref name="environment"/>: variables set for this exe alone.
         /// </summary>
-        public static void WhileMounted(string exeUnderTest, string args, string? mountRoot, Action<LiveMount> whileMounted, TimeSpan? timeout = null)
+        public static void WhileMounted(string exeUnderTest, string args, Action<LiveMount> whileMounted, TimeSpan? timeout = null,
+            IReadOnlyDictionary<string, string>? environment = null)
         {
             var psi = new ProcessStartInfo(exeUnderTest, $"{args} --no-explorer")
             {
@@ -139,8 +153,10 @@ namespace clonezilla_util_tests.Mount
                 RedirectStandardError = true,
                 RedirectStandardInput = true
             };
+            foreach (var (name, value) in environment ?? new Dictionary<string, string>()) psi.Environment[name] = value;
             var mountingComplete = new ManualResetEventSlim(false);
             var output = new ConcurrentQueue<string>();
+            string? mountedAt = null;   //where the exe says the mount is, once it has said so
             var process = Process.Start(psi);
             if (process != null)
             {
@@ -150,6 +166,7 @@ namespace clonezilla_util_tests.Mount
                 {
                     if (line == null) return;
                     output.Enqueue(line);
+                    if (MountProviders.MountedAt(line) is { } root) Volatile.Write(ref mountedAt, root);
                     if (line.Contains("Mounting complete")) mountingComplete.Set();
                 }
                 process.OutputDataReceived += (_, e) => OnLine(e.Data);
@@ -185,7 +202,7 @@ namespace clonezilla_util_tests.Mount
                     Thread.Sleep(1000);
                 }
 
-                whileMounted(new LiveMount(process!, waited, maxWait, output));
+                whileMounted(new LiveMount(process!, waited, maxWait, output, Volatile.Read(ref mountedAt) ?? ""));
             }
             finally
             {
@@ -199,7 +216,7 @@ namespace clonezilla_util_tests.Mount
                     //the process may already have exited
                 }
 
-                if (mountRoot != null) WaitForMountGone(mountRoot, TimeSpan.FromSeconds(90));
+                if (Volatile.Read(ref mountedAt) is { } root && MountProviders.IsDriveLetter(root)) WaitForMountGone(root, TimeSpan.FromSeconds(90));
             }
         }
 
@@ -221,9 +238,11 @@ namespace clonezilla_util_tests.Mount
             }
         }
 
-        public class FileDetails(string fullPath, string md5, long? lengthForMd5 = null)
+        /// <summary>A file a mount is expected to serve: its path within the mount, and the MD5 of its content (or of
+        /// its first <see cref="LengthForMd5"/> bytes).</summary>
+        public class FileDetails(string relativePath, string md5, long? lengthForMd5 = null)
         {
-            public string FullPath = fullPath;
+            public string RelativePath = relativePath;
             public string MD5 = md5;
             public long? LengthForMd5 = lengthForMd5;
         }

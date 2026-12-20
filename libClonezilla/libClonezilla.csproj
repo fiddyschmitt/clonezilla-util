@@ -29,7 +29,7 @@
     <ProjectReference Include="..\lib7Zip\lib7Zip.csproj" />
     <ProjectReference Include="..\libBzip2\libBzip2.csproj" />
     <ProjectReference Include="..\libCommon\libCommon.csproj" />
-    <ProjectReference Include="..\libDokan\libDokan.csproj" />
+    <ProjectReference Include="..\libVFS\libVFS.csproj" />
     <ProjectReference Include="..\libPartclone\libPartclone.csproj" />
   </ItemGroup>
 

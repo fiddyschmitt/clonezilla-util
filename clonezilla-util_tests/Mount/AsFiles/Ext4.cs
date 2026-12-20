@@ -7,19 +7,16 @@ using static clonezilla_util_tests.Mount.TestUtility;
 
 namespace clonezilla_util_tests.Mount.AsFiles
 {
-    [TestClass]
-    [DoNotParallelize]
-    public class Ext4
+    public abstract class Ext4(MountProvider provider) : MountTests(provider)
     {
         [TestMethod]
         public void ext4()
         {
             ConfirmFilesExist(
-                Main.ExeUnderTest,
-                """mount --input "E:\clonezilla-util-test resources\drive images\ext4\2022-08-16_ext4.img" --mount L:\ """,
+                """mount --input "E:\clonezilla-util-test resources\drive images\ext4\2022-08-16_ext4.img" """,
                 [
-                    new FileDetails(@"L:\hello.txt", "bad9425ff652b1bd52b49720abecf0ba"),
-                    new FileDetails(@"L:\config_files\test.xml", "81dfa8e288df74cebc654c582a3abebc"),
+                    new FileDetails(@"hello.txt", "bad9425ff652b1bd52b49720abecf0ba"),
+                    new FileDetails(@"config_files\test.xml", "81dfa8e288df74cebc654c582a3abebc"),
                 ]);
         }
 
@@ -29,12 +26,14 @@ namespace clonezilla_util_tests.Mount.AsFiles
             //Takes a long time because 7z.exe tries to scan across the entire 33 GB file, requiring the zstandard stream (even though only 1 MB) to be opened over and over by SeekableStreamUsingRestarts
 
             ConfirmFilesExist(
-                Main.ExeUnderTest,
-                """mount --input "E:\clonezilla-util-test resources\drive images\ext4\2022-08-16_ext4.img.zst" --mount L:\ """,
+                """mount --input "E:\clonezilla-util-test resources\drive images\ext4\2022-08-16_ext4.img.zst" """,
                 [
-                    new FileDetails(@"L:\hello.txt", "bad9425ff652b1bd52b49720abecf0ba"),
-                    new FileDetails(@"L:\config_files\test.xml", "81dfa8e288df74cebc654c582a3abebc"),
+                    new FileDetails(@"hello.txt", "bad9425ff652b1bd52b49720abecf0ba"),
+                    new FileDetails(@"config_files\test.xml", "81dfa8e288df74cebc654c582a3abebc"),
                 ]);
         }
     }
+
+    [TestClass, DoNotParallelize] public class Ext4_Dokan() : Ext4(MountProvider.Dokan);
+    [TestClass, DoNotParallelize] public class Ext4_Smb() : Ext4(MountProvider.Smb);
 }
